@@ -152,9 +152,6 @@ void init_and_spawn_task(void*)
     GCHECK_OK(err, "failed to initialize onboard i2c peripheral driver");
 
 #if 1
-    HAL_GPIO_WritePin(GDRV_PWREN_GPIO_Port, GDRV_PWREN_Pin, GPIO_PIN_SET);
-    vTaskDelay(pdMS_TO_TICKS(100));
-
     if (auto bus = g_i2c_bus_onboard.acquire(0))
     {
         i2c::Dev tmp1(*bus, tmp112::addr::kVcc, XferMethod::kIRQ, pdMS_TO_TICKS(20));
