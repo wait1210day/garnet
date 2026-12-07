@@ -28,16 +28,14 @@
 #include "base/panic_init.h"
 #include "base/utils.h"
 
-#include "services/fumi/logger.h"
-#include "services/hermes.h"
-#include "services/hermes_messages.h"
-
 #include "drivers/ll_helper.h"
 #include "drivers/i2c_bus.h"
 #include "drivers/i2c_device.h"
-#include "drivers/i2cdev/pca9536.h"
 #include "drivers/i2cdev/tmp112.h"
 #include "drivers/uart.h"
+
+#include "services/hermes.h"
+#include "services/hermes_messages.h"
 #include "services/fumi/logger.h"
 #include "services/fumi/cmdpipe.h"
 #include "services/janus.h"
