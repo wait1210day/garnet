@@ -23,6 +23,8 @@
 #include "base/panic_init.h"
 #include "base/priorities.h"
 #include "base/utils.h"
+#include "base/cali.h"
+#include "base/ewma_filter.h"
 #include "base/coro/port.h"
 #include "base/coro/ecr.h"
 
@@ -32,15 +34,32 @@
 #include "drivers/i2c_device.h"
 #include "drivers/i2cdev/tmp112.h"
 
+#include "control/ctrloop.h"
+
 #include "services/fumi/logger.h"
 #include "services/fumi/cmdpipe.h"
 #include "services/hermes.h"
 #include "services/hermes_messages.h"
+#include "services/janus.h"
 
 namespace
 {
 
 constexpr auto kTAG = FUMI_LITERAL_STR("app_main");
+
+const AdcCaliCoeffs g_cali = {
+    .v1 = {0.009759f, 0.045531f},
+    .v2 = {0.009756f, 0.025271f},
+    .i1 = {0.018785f, -42.239928f},
+    .i2 = {0.018632f, -41.895109f},
+
+    // Idel current sense gain: -26.4mV/A * 1.5 = 39.6mV/A
+    //   k = 1/4095 * 3000mV / (39.6mV/A) = 0.018500
+    //   b = -1500mV / (39.6mV/A) = -37.88
+    // => forward transform: i_L = raw * k + b = raw * 0.0185 - 37.88
+    // => inverse transform: raw = (i_L + 37.88) / 0.0185 = i_L * 54.054 + 2047.5
+    .il_inv = {54.054f, 2047.5f}
+};
 
 struct Peripherals
 {
@@ -68,6 +87,13 @@ I2C_BUS_IRQ_HANDLER_IMPL(I2C1_EV_IRQHandler, g_i2c_bus_onboard, i2c_event)
 I2C_BUS_IRQ_HANDLER_IMPL(I2C1_ER_IRQHandler, g_i2c_bus_onboard, i2c_error)
 I2C_BUS_IRQ_HANDLER_IMPL(DMA2_Channel1_IRQHandler, g_i2c_bus_onboard, tx_dma)
 I2C_BUS_IRQ_HANDLER_IMPL(DMA2_Channel2_IRQHandler, g_i2c_bus_onboard, rx_dma)
+
+GARNET_CCMRAM_DATA ctrl::Ctrloop::FastRamContext g_ctrl_fastram;
+ctrl::Ctrloop g_ctrl;
+CTRLOOP_FAST_IRQ_HANDLER_IMPL(ADC1_2_IRQHandler, g_ctrl, adc_injected)
+CTRLOOP_IRQ_HANDLER_IMPL(HRTIM1_FLT_IRQHandler, g_ctrl, hrtim_fault)
+
+Janus g_janus;
 
 fumi::SharedResources g_fumi_shared;
 fumi::CmdPipe g_fumi_cmdpipe;
@@ -119,55 +145,85 @@ void app_main()
     });
     GCHECK_OK(err, "failed to initialize onboard i2c bus driver");
 
-
-    ecr::StaticFiber<1024> read_temp("read_temp", 1);
-
-    struct TempMsg
-    {
-        using Topic = hermes::Topic<1, TempMsg>;
-        float data;
-    };
-
-    using namespace std::chrono_literals;
-    read_temp.spawn(g_executor, []() -> ecr::Task<void> {
-        auto bus = co_await g_i2c_bus_onboard.acquire();
-        i2c::Dev tmp(bus, tmp112::addr::kVcc, XferMethod::kIRQ, 10ms);
-
-        auto res = co_await tmp.write(
-            tmp112::CR::OS::assign(0),
-            tmp112::CR::FQ::assign(tmp112::FaultQueue::k6Faults),
-            tmp112::CR::TM::assign(tmp112::ThermostatMode::kComparator),
-            tmp112::CR::SD::assign(tmp112::ShutdownMode::kContinuous),
-            tmp112::CR::RATE::assign(tmp112::ConvRate::k4Hz),
-            tmp112::CR::EM::assign(tmp112::ExtendedMode::kExtended13Bit));
-
-        if (!res)
-        {
-            FUMI_LOGE(kTAG, "failed to configure tmp112");
-            co_return;
-        }
-
-        while (true)
-        {
-            if (auto reg = co_await tmp.read<tmp112::TMPR>())
-            {
-                float t = tmp112::raw_to_celsius_13bit(reg->raw());
-                (void) hermes::get_default_bus().pub<TempMsg::Topic>({.data = t});
-                FUMI_LOGI(kTAG, "tmp1 = %.02f C, published", t);
-            }
-            co_await ecr::delay(1s);
-        }
+    // Janus, core power management service
+    err = g_janus.init({
+        .executor = &g_executor,
+        .ctrl_config = {
+            .ll_adc1 = g_periphs.ll_adc1,
+            .ll_adc2 = g_periphs.ll_adc2,
+            .ll_hrtim = g_periphs.ll_hrtim,
+            .hrtim_ovp_fault_num = LL_HRTIM_FAULT_4,
+            .dac_pcmc = g_periphs.dac_pcmc,
+            .dac_zcd = g_periphs.dac_zcd,
+            .comp_pcmc = g_periphs.comp_pcmc,
+            .comp_zcd = g_periphs.comp_zcd,
+            .cali = &g_cali,
+            .fast_ram_ctx = &g_ctrl_fastram
+        },
+        .ctrl = &g_ctrl,
+        .bus = &g_i2c_bus_onboard,
+        .priority = PriorityTraits<Priority::kJanus>::as_u8(),
+        .gdrv_pwren_port = GDRV_PWREN_GPIO_Port,
+        .gdrv_pwren_pin = GDRV_PWREN_Pin
     });
+    GCHECK_OK(err, "failed to initialize janus");
 
-    ecr::StaticFiber<512> receiver("receiver", 1);
-    receiver.spawn(g_executor, []() -> ecr::Task<void> {
-        hermes::OverwriteQueue<TempMsg::Topic> q;
-        (void) hermes::get_default_bus().sub_overwrite(q);
+    panic::append_fail_safe_callback(+[](void*) {
+        // emergency case, just shutdown the power stage rudely.
+        LL_GPIO_ResetOutputPin(GDRV_PWREN_GPIO_Port, GDRV_PWREN_Pin);
+    }, nullptr);
 
+
+    ecr::StaticFiber<1024> debug_monitor("debug_monitor", 1);
+    debug_monitor.spawn(g_executor, []() -> ecr::Task<void> {
+        using namespace std::chrono_literals;
+
+        EwmaFilterF32 v1_flt(0.8);
+        EwmaFilterF32 v2_flt(0.8);
+        EwmaFilterF32 i1_flt(0.2);
+        EwmaFilterF32 i2_flt(0.2);
+
+        uint32_t prescaler = 0;
+
+        // TODO(masshiroio): implement slow sensor fetching & aggregating task.
+        ctrl::Measures meas{};
         while (true)
         {
-            auto result = co_await q.wait();
-            FUMI_LOGI(kTAG, "received temp from hermes: %.02f", result.payload.data);
+            co_await ecr::delay(1ms);
+
+            if (!g_ctrl.get_measures_reader().try_load<Priority::kInitAndSpawn>(meas))
+                continue;
+
+            const float v1 = v1_flt.update(meas.v1);
+            const float v2 = v2_flt.update(meas.v2);
+            const float i1 = i1_flt.update(meas.i1);
+            const float i2 = i2_flt.update(meas.i2);
+
+            if (++prescaler == 1000)
+            {
+                float eff = 0.0f;
+                if (i1 * v1 >= 1)
+                {
+                    eff = i2 * v2 / (i1 * v1);
+                }
+
+                auto ctrl_state_str =
+                    meas.ctrl_state == ctrl::ControlState::kUnmanaged ?
+                    FUMI_LITERAL_STR("unmanaged") : FUMI_LITERAL_STR("operational");
+
+                FUMI_LOGI(kTAG, "%s, %.02fV;%.02fA %.02fV;%.02fA eff=%.03f iref=%.02f",
+                    ctrl_state_str, v1, i1, v2, i2, eff, meas.iref);
+
+                prescaler = 0;
+
+                /*
+                (void) hermes::get_default_bus().pub<msg::Setpoint::Topic>({
+                    .outstate = ctrl::OutputState::kRegulated,
+                    .vout = 12.0f,
+                    .iout = 1.0f
+                });
+                */
+            }
         }
     });
 

@@ -78,9 +78,9 @@ add_executable(garnet
     src/services/fumi/logger.cpp
     src/services/fumi/cmdpipe.cpp
     src/services/hermes.cpp
-    #src/services/janus.cpp
+    src/services/janus.cpp
 
-    #src/control/ctrloop.cpp
+    src/control/ctrloop.cpp
 
     #src/app_main.cpp
     src/app_main_ecr.cpp
