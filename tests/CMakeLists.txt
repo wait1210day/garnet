@@ -40,6 +40,8 @@ include(GoogleTest)
 
 add_executable(test_ecr
     "${CMAKE_CURRENT_SOURCE_DIR}/coro/test_ecr.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/coro/test_sync.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/coro/test_queue.cpp"
 )
 target_link_libraries(test_ecr PRIVATE
     ecr

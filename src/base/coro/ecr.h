@@ -10,6 +10,9 @@
 #include "base/coro/executor.h"
 #include "base/coro/task.h"
 #include "base/coro/awaitables.h"
+#include "base/coro/signal.h"
+#include "base/coro/mutex.h"
+#include "base/coro/queue.h"
 #include "base/coro/fiber.h"
 
 #endif // GARNET_CORO_ECR_H
