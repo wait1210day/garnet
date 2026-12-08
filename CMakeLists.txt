@@ -73,10 +73,10 @@ add_executable(garnet
     #src/drivers/i2c_bus.cpp
     src/drivers/uart.cpp
 
-    #src/services/fumi/wirecodec.cpp
-    #src/services/fumi/shared.cpp
-    #src/services/fumi/logger.cpp
-    #src/services/fumi/cmdpipe.cpp
+    src/services/fumi/wirecodec.cpp
+    src/services/fumi/shared.cpp
+    src/services/fumi/logger.cpp
+    src/services/fumi/cmdpipe.cpp
     #src/services/hermes.cpp
     #src/services/janus.cpp
 
@@ -114,18 +114,18 @@ set_property(TARGET garnet APPEND PROPERTY ADDITIONAL_CLEAN_FILES
 # Keep the CubeMX compatibility workaround for toolchains that infer libob.
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
-#add_custom_command(
-#    TARGET garnet POST_BUILD
-#
-#    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_fumicon_json.py"
-#        "$<TARGET_FILE:garnet>" "${CMAKE_CURRENT_BINARY_DIR}/fumicon.json"
-#
-#    BYPRODUCTS
-#        ${CMAKE_CURRENT_BINARY_DIR}/fumicon.json
-#
-#    COMMENT "Generating fumicon firmware metadata fumicon.json..."
-#    VERBATIM
-#)
+add_custom_command(
+    TARGET garnet POST_BUILD
+
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_fumicon_json.py"
+        "$<TARGET_FILE:garnet>" "${CMAKE_CURRENT_BINARY_DIR}/fumicon.json"
+
+    BYPRODUCTS
+        ${CMAKE_CURRENT_BINARY_DIR}/fumicon.json
+
+    COMMENT "Generating fumicon firmware metadata fumicon.json..."
+    VERBATIM
+)
 
 option(GARNET_ENABLE_FLASH "Provide the OpenOCD flash target" ON)
 if(GARNET_ENABLE_FLASH)

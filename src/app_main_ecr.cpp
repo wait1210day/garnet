@@ -21,6 +21,7 @@
 // app headers
 #include "base/defs.h"
 #include "base/panic_init.h"
+#include "base/priorities.h"
 #include "base/utils.h"
 #include "base/coro/port.h"
 #include "base/coro/ecr.h"
@@ -28,8 +29,13 @@
 #include "drivers/ll_helper.h"
 #include "drivers/uart.h"
 
+#include "services/fumi/logger.h"
+#include "services/fumi/cmdpipe.h"
+
 namespace
 {
+
+constexpr auto kTAG = FUMI_LITERAL_STR("app_main");
 
 struct Peripherals
 {
@@ -52,11 +58,14 @@ UART_IRQ_HANDLER_IMPL(USART2_IRQHandler, g_uart, usart)
 UART_IRQ_HANDLER_IMPL(DMA2_Channel3_IRQHandler, g_uart, tx_dma)
 UART_IRQ_HANDLER_IMPL(DMA2_Channel4_IRQHandler, g_uart, rx_dma)
 
+fumi::SharedResources g_fumi_shared;
+fumi::CmdPipe g_fumi_cmdpipe;
+ecr::Executor g_executor;
+
 
 void app_main()
 {
-    ecr::Executor executor;
-
+    // UART driver and fumi service
     ErrStatus err = g_uart.init({
         .uart = g_periphs.ll_uart,
         .tx_dma = { DMA2, LL_DMA_CHANNEL_3 },
@@ -64,46 +73,43 @@ void app_main()
     });
     GCHECK_OK(err, "failed to initialize UART port");
 
-    ecr::StaticFiber<256> blink("blink", 1);
-    ecr::StaticFiber<1024> console("console", 0);
+    g_fumi_shared.init({ .ll_crc = CRC, .uart_tx = &g_uart.tx() });
+
+    GCHECK_OK(fumi::get_default_logger().init({
+        .executor = &g_executor,
+        .shared = &g_fumi_shared,
+        .priority = PriorityTraits<Priority::kFumiLogger>::as_u8(),
+    }), "failed to start fumi logger");
+
+    GCHECK_OK(g_fumi_cmdpipe.init({
+        .executor = &g_executor,
+        .shared = &g_fumi_shared,
+        .uart_rx = &g_uart.rx(),
+        .priority = PriorityTraits<Priority::kFumiCmdPipe>::as_u8(),
+    }), "failed to start fumi cmdpipe");
+
+    // Banner
+    FUMI_LOGI(kTAG, "Garnet: digital GaN buck-boost power module [version 0.1]");
+    if (!check_build_id_sha1())
+        panic::panic("broken firmware build: invalid build hash section");
+    auto build_hash = get_build_id_sha1();
+    FUMI_LOGI(kTAG, "firmware build hash (sha1): %02x%02x%02x%02x%02x...",
+        build_hash[0], build_hash[1], build_hash[2], build_hash[3], build_hash[4]);
+
+
+    ecr::StaticFiber<128> blink("blink", 1);
 
     using namespace std::chrono_literals;
-    blink.spawn(executor, []() -> ecr::Task<void> {
+    blink.spawn(g_executor, []() -> ecr::Task<void> {
         while (true)
         {
+            FUMI_LOGI(kTAG, "green led toggle...");
             LL_GPIO_TogglePin(LED_G_GPIO_Port, LED_G_Pin);
             co_await ecr::delay(1s);
         }
     });
 
-    console.spawn(executor, []() -> ecr::Task<void> {
-        auto tx = co_await g_uart.tx().acquire();
-        auto rx = co_await g_uart.rx().acquire();
-
-        static uint8_t recvbuf[128];
-        while (true)
-        {
-            static const char msg1[] = "Received: ";
-            static const char msg2[] = "\r\n";
-            static const char msg3[] = "No message for 3s...\r\n";
-
-            auto read_result = co_await rx.read_some(recvbuf, 3s);
-
-            if (read_result.status == uart::Receiver::Status::kOk)
-            {
-                co_await tx.transmit({reinterpret_cast<const uint8_t*>(msg1), sizeof(msg1) - 1}, XferMethod::kDMA, 10ms);
-                co_await tx.transmit({recvbuf, read_result.size}, XferMethod::kDMA, 10ms);
-                co_await tx.transmit({reinterpret_cast<const uint8_t*>(msg2), sizeof(msg2) - 1}, XferMethod::kDMA, 10ms);
-                bzero(recvbuf, sizeof(recvbuf));
-            }
-            else if (read_result.status == uart::Receiver::Status::kTimeout)
-            {
-                co_await tx.transmit({reinterpret_cast<const uint8_t*>(msg3), sizeof(msg3) - 1}, XferMethod::kDMA, 10ms);
-            }
-        }
-    });
-
-    executor.run();
+    g_executor.run();
 }
 
 } // namespace anonymous

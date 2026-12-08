@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: 2026 masshiroio <masshirosora.io@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <chrono>
 #include <cstring>
 
-#include "FreeRTOS.h"
-#include "queue.h"
-
 #include "base/panic.h"
+#include "base/utils.h"
 #include "services/fumi/logger.h"
-#include "services/fumi/wirecodec.h"
 #include "services/fumi/protocol.h"
+#include "services/fumi/wirecodec.h"
 
 namespace fumi
 {
@@ -17,7 +16,7 @@ namespace fumi
 namespace
 {
 Logger g_default_logger;
-} // namespace anonymous
+} // namespace
 
 LiteralStrId strerr(ErrStatus err)
 {
@@ -31,7 +30,7 @@ LiteralStrId strerr(ErrStatus err)
     }
 }
 
-Logger& get_default_logger()
+Logger &get_default_logger()
 {
     return g_default_logger;
 }
@@ -45,43 +44,43 @@ int32_t Logger::try_get_free_slot_index()
         return -1;
     }
 
-    uint8_t slot_idx;
-    if (!q_free_slot_.receive(slot_idx, kNoSlotTimeout))
+    auto slot_idx = q_free_slot_.try_recv();
+    if (!slot_idx.has_value())
     {
         stats_.drop_no_free_slot++;
         return -1;
     }
-    GCHECK(slot_idx < kNbSlots);
+    GCHECK(*slot_idx < kNbSlots);
 
-    return slot_idx;
+    return *slot_idx;
 }
 
 void Logger::submit_slot(uint8_t slot_idx)
 {
-    if (!q_ready_slot_.send(slot_idx, 0))
+    if (!q_ready_slot_.try_send(slot_idx))
     {
         stats_.drop_unknown++;
-        q_free_slot_.send(slot_idx, 0);
+        (void)q_free_slot_.try_send(slot_idx);
     }
 }
 
 
-[[noreturn]] void Logger::task_routine()
+ecr::Task<void> Logger::task_routine(Logger *self)
 {
+    using namespace std::chrono_literals;
+
     while (true)
     {
-        uint8_t slot_idx;
-        if (!q_ready_slot_.receive(slot_idx, portMAX_DELAY))
-            continue;
+        const uint8_t slot_idx = co_await self->q_ready_slot_.recv();
         GCHECK(slot_idx < kNbSlots && "invalid slot index");
 
-        Message *slot = &slots_[slot_idx];
-        ScopeExitGuard send_free_slot([&] {
-            q_free_slot_.send(slot_idx, 0);
+        Message *slot = &self->slots_[slot_idx];
+        ScopeExitGuard send_free_slot([self, slot_idx] {
+            (void)self->q_free_slot_.try_send(slot_idx);
         });
 
-        auto result = shared_->encode_send_frame(
-            proto::Channel::kLog, pdMS_TO_TICKS(10), [&](proto::PacketWriter& w) {
+        auto result = co_await self->shared_->encode_send_frame(
+            proto::Channel::kLog, 10ms, [slot, &send_free_slot](proto::PacketWriter &w) {
                 w.write_enum(slot->level);
                 w.write_numeric<uint64_t>(slot->timestamp);
                 w.write_sstr(slot->tag);
@@ -95,38 +94,32 @@ void Logger::submit_slot(uint8_t slot_idx)
         );
 
         if (result == FrameError::kOk)
-            stats_.sent++;
+            self->stats_.sent++;
         else if (result == FrameError::kErrAcquireLock)
-            stats_.resource_unavail_error++;
+            self->stats_.resource_unavail_error++;
         else if (result == FrameError::kErrTransport)
-            stats_.uart_tx_error++;
+            self->stats_.uart_tx_error++;
         else if (result == FrameError::kErrEncode)
-            stats_.encode_error++;
+            self->stats_.encode_error++;
         else
-            stats_.drop_unknown++;
+            self->stats_.drop_unknown++;
     }
 }
 
-ErrStatus Logger::init(const Config& config)
+ErrStatus Logger::init(const Config &config)
 {
-    shared_ = config.shared;
+    if (!config.executor || !config.shared)
+        return ErrStatus::kInvalidArg;
 
-    q_free_slot_.init();
-    q_ready_slot_.init();
+    shared_ = config.shared;
 
     // Initially, all the slots are available (free). Add them to the
     // FREE queue so that a log producer can get one free slot.
     for (uint8_t i = 0; i < kNbSlots; i++)
-        q_free_slot_.send(i, 0);
+        GCHECK(q_free_slot_.try_send(i));
 
-    task_ = xTaskCreateStatic(+[](void *self) {
-        static_cast<Logger*>(self)->task_routine();
-    },
-        "fumi::logger", kTaskStackDepth, this,
-        config.task_priority, task_stack_, &task_data_
-    );
-    if (task_ == nullptr)
-        return ErrStatus::kFail;
+    fiber_.emplace(fiber_arena_, "fumi::logger", config.priority);
+    fiber_->spawn(*config.executor, &Logger::task_routine, this);
 
     ready_ = true;
     return ErrStatus::kOk;
@@ -137,7 +130,7 @@ void Logger::set_level(proto::LogLevel level)
     level_.store(level, std::memory_order_relaxed);
 }
 
-void Logger::get_stats_approx(Stats& out) const
+void Logger::get_stats_approx(Stats &out) const
 {
     memcpy(&out, &stats_, sizeof(stats_));
 }
