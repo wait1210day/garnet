@@ -50,14 +50,14 @@ target_link_options(garnet_mcu INTERFACE
 add_subdirectory(cmake/cubemx)
 
 # FreeRTOS library (using upstream CMake)
-set(FREERTOS_PORT GCC_ARM_CM4F CACHE STRING "")
-set(FREERTOS_HEAP "4" CACHE STRING "")
+#set(FREERTOS_PORT GCC_ARM_CM4F CACHE STRING "")
+#set(FREERTOS_HEAP "4" CACHE STRING "")
 
-add_library(freertos_config INTERFACE)
-target_include_directories(freertos_config SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(freertos_config INTERFACE garnet_mcu)
+#add_library(freertos_config INTERFACE)
+#target_include_directories(freertos_config SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+#target_link_libraries(freertos_config INTERFACE garnet_mcu)
 
-add_subdirectory(third_party/freertos)
+#add_subdirectory(third_party/freertos)
 
 # Main application target
 add_executable(garnet
@@ -65,34 +65,33 @@ add_executable(garnet
 
     src/base/utils.cpp
     src/base/panic.cpp
-    src/base/freertos_hook.cpp
+    src/base/coro/port_stm32.cpp
+    src/base/coro/executor.cpp
+    #src/base/freertos_hook.cpp
 
     src/drivers/ll_helper.cpp
-    src/drivers/i2c_bus.cpp
+    #src/drivers/i2c_bus.cpp
     src/drivers/uart.cpp
 
-    src/services/fumi/wirecodec.cpp
-    src/services/fumi/shared.cpp
-    src/services/fumi/logger.cpp
-    src/services/fumi/cmdpipe.cpp
-    src/services/hermes.cpp
-    src/services/janus.cpp
+    #src/services/fumi/wirecodec.cpp
+    #src/services/fumi/shared.cpp
+    #src/services/fumi/logger.cpp
+    #src/services/fumi/cmdpipe.cpp
+    #src/services/hermes.cpp
+    #src/services/janus.cpp
 
-    src/control/ctrloop.cpp
+    #src/control/ctrloop.cpp
 
-    src/app_main.cpp
+    #src/app_main.cpp
+    src/app_main_ecr.cpp
 )
 
 target_include_directories(garnet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 set_target_properties(garnet PROPERTIES SUFFIX ".elf")
-target_link_libraries(garnet PRIVATE
-    cubemx::cubemx
-    freertos_kernel
-    m
-)
+target_link_libraries(garnet PRIVATE cubemx::cubemx m)
 
-# HAL/LL and FreeRTOS remain without LTO.
+# HAL/LL without LTO.
 # TODO(masshiroio): make everything compile with LTO
 foreach(target IN ITEMS garnet cubemx_board)
     target_compile_options(${target} PRIVATE -flto -fno-strict-aliasing)
@@ -115,18 +114,18 @@ set_property(TARGET garnet APPEND PROPERTY ADDITIONAL_CLEAN_FILES
 # Keep the CubeMX compatibility workaround for toolchains that infer libob.
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
-add_custom_command(
-    TARGET garnet POST_BUILD
-
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_fumicon_json.py"
-        "$<TARGET_FILE:garnet>" "${CMAKE_CURRENT_BINARY_DIR}/fumicon.json"
-
-    BYPRODUCTS
-        ${CMAKE_CURRENT_BINARY_DIR}/fumicon.json
-
-    COMMENT "Generating fumicon firmware metadata fumicon.json..."
-    VERBATIM
-)
+#add_custom_command(
+#    TARGET garnet POST_BUILD
+#
+#    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_fumicon_json.py"
+#        "$<TARGET_FILE:garnet>" "${CMAKE_CURRENT_BINARY_DIR}/fumicon.json"
+#
+#    BYPRODUCTS
+#        ${CMAKE_CURRENT_BINARY_DIR}/fumicon.json
+#
+#    COMMENT "Generating fumicon firmware metadata fumicon.json..."
+#    VERBATIM
+#)
 
 option(GARNET_ENABLE_FLASH "Provide the OpenOCD flash target" ON)
 if(GARNET_ENABLE_FLASH)
