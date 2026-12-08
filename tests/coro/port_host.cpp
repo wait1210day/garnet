@@ -25,6 +25,11 @@ Clock::time_point Clock::now() noexcept
 namespace port
 {
 
+void init() noexcept
+{
+    test_reset_clock();
+}
+
 [[noreturn]] void panic(const char *msg, std::source_location loc) noexcept
 {
     std::fprintf(stderr, "ecr panic at %s:%u (%s): %s\n",
@@ -42,6 +47,10 @@ CriticalSection::~CriticalSection() noexcept
 {
     --g_cs_depth;
     (void)saved_state_;
+}
+
+void notify_event() noexcept
+{
 }
 
 void wait_for_event(Instant next_deadline) noexcept

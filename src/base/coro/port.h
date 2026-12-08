@@ -31,6 +31,10 @@ using Instant = Clock::time_point;
 namespace port
 {
 
+// Initialize platform timebase (e.g. 1ms SysTick on Cortex-M).
+// Call once after SystemClock_Config() before running Executor.
+void init() noexcept;
+
 [[noreturn]] void panic(
     const char *msg,
     std::source_location loc = std::source_location::current()) noexcept;
@@ -50,6 +54,10 @@ public:
 private:
     uint32_t saved_state_{0};
 };
+
+// Called by Executor::post() after enqueuing a runnable node.
+// On Cortex-M this issues SEV so a concurrent WFE cannot miss the wakeup.
+void notify_event() noexcept;
 
 // Called by Executor::run() when no fibers are ready.
 // `next_deadline` is Instant::max() if no timers are pending.

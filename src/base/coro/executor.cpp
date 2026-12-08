@@ -20,15 +20,19 @@ void Executor::enqueue_ready_locked(ExecNode &node) noexcept
 
 bool Executor::post(ExecNode &node) noexcept
 {
-    port::CriticalSection cs;
+    {
+        port::CriticalSection cs;
 
-    if (node.state == ExecNode::State::kReady)
-        return false;
+        if (node.state == ExecNode::State::kReady)
+            return false;
 
-    if (node.state == ExecNode::State::kWaitingTimer)
-        timer_queue_.remove(node);
+        if (node.state == ExecNode::State::kWaitingTimer)
+            timer_queue_.remove(node);
 
-    enqueue_ready_locked(node);
+        enqueue_ready_locked(node);
+    }
+
+    port::notify_event();
     return true;
 }
 
