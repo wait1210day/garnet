@@ -34,6 +34,8 @@
 
 #include "services/fumi/logger.h"
 #include "services/fumi/cmdpipe.h"
+#include "services/hermes.h"
+#include "services/hermes_messages.h"
 
 namespace
 {
@@ -105,6 +107,10 @@ void app_main()
     FUMI_LOGI(kTAG, "firmware build hash (sha1): %02x%02x%02x%02x%02x...",
         build_hash[0], build_hash[1], build_hash[2], build_hash[3], build_hash[4]);
 
+    // Message bus, single global instance
+    hermes::get_default_bus().init();
+    FUMI_LOGI(kTAG, "initialized hermes message bus");
+
     // Onboard i2c bus driver
     err = g_i2c_bus_onboard.init({
         .i2c = g_periphs.i2c_onboard,
@@ -115,6 +121,12 @@ void app_main()
 
 
     ecr::StaticFiber<1024> read_temp("read_temp", 1);
+
+    struct TempMsg
+    {
+        using Topic = hermes::Topic<1, TempMsg>;
+        float data;
+    };
 
     using namespace std::chrono_literals;
     read_temp.spawn(g_executor, []() -> ecr::Task<void> {
@@ -140,9 +152,22 @@ void app_main()
             if (auto reg = co_await tmp.read<tmp112::TMPR>())
             {
                 float t = tmp112::raw_to_celsius_13bit(reg->raw());
-                FUMI_LOGI(kTAG, "tmp1 = %.02f C", t);
+                (void) hermes::get_default_bus().pub<TempMsg::Topic>({.data = t});
+                FUMI_LOGI(kTAG, "tmp1 = %.02f C, published", t);
             }
             co_await ecr::delay(1s);
+        }
+    });
+
+    ecr::StaticFiber<512> receiver("receiver", 1);
+    receiver.spawn(g_executor, []() -> ecr::Task<void> {
+        hermes::OverwriteQueue<TempMsg::Topic> q;
+        (void) hermes::get_default_bus().sub_overwrite(q);
+
+        while (true)
+        {
+            auto result = co_await q.wait();
+            FUMI_LOGI(kTAG, "received temp from hermes: %.02f", result.payload.data);
         }
     });
 

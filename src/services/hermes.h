@@ -5,18 +5,14 @@
 #define GARNET_HERMES_H
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <span>
 #include <type_traits>
 
-#include "FreeRTOS.h"
-#include "queue.h"
-#include "task.h"
-
+#include "base/coro/ecr.h"
 #include "base/err.h"
-#include "base/static_queue.h"
 #include "base/panic.h"
 
 namespace hermes
@@ -41,8 +37,8 @@ concept TopicDef = requires {
 struct MessageHeader
 {
     uint16_t topic;
-    TaskHandle_t from_task;
-    TickType_t timestamp_ticks;
+    const ecr::FiberContext *from_fiber;
+    ecr::Instant timestamp;
 };
 
 template<TopicDef TopicT>
@@ -58,40 +54,37 @@ struct Message
 namespace detail
 {
 
-enum class DeliveryMode : uint8_t
-{
-    kQueue,
-    kOverwrite,
-};
-
 struct SubscriptionNode
 {
-    QueueHandle_t queue = nullptr;
-    SubscriptionNode* next = nullptr;
-    bool used = false;
-    DeliveryMode mode = DeliveryMode::kQueue;
+    using DeliverFn = void (*)(void *sink, const void *msg) noexcept;
+
+    void *sink{nullptr};
+    DeliverFn deliver{nullptr};
+    SubscriptionNode *next{nullptr};
+    bool used{false};
 };
 
 template<size_t MaxTopics>
 struct TopicTable
 {
-    std::array<SubscriptionNode*, MaxTopics> heads{};
+    std::array<SubscriptionNode *, MaxTopics> heads{};
 };
 
 } // namespace detail
 
-template<TopicDef TopicT, size_t QUEUE_DEPTH>
-class Queue final : public StaticQueue<Message<TopicT>, QUEUE_DEPTH>
+template<TopicDef TopicT, size_t QueueDepth>
+class Queue final : public ecr::Queue<Message<TopicT>, QueueDepth>
 {
 public:
-    using StaticQueue<Message<TopicT>, QUEUE_DEPTH>::StaticQueue;
+    using ecr::Queue<Message<TopicT>, QueueDepth>::Queue;
 };
 
+// Latest-value-wins single-consumer subscription endpoint backed by ecr::Signal.
 template<TopicDef TopicT>
-class OverwriteQueue final : public StaticQueue<Message<TopicT>, 1>
+class OverwriteQueue final : public ecr::Signal<Message<TopicT>>
 {
 public:
-    using StaticQueue<Message<TopicT>, 1>::StaticQueue;
+    using ecr::Signal<Message<TopicT>>::Signal;
 };
 
 template<size_t MaxTopics = 16, size_t MaxSubscriptions = 16, size_t MaxPayloadBytes = 128>
@@ -102,16 +95,11 @@ public:
 
     void init()
     {
-        taskENTER_CRITICAL();
+        const ecr::port::CriticalSection cs;
         for (auto& node : sub_pool_)
-        {
             node = {};
-        }
         for (auto& head : topics_.heads)
-        {
             head = nullptr;
-        }
-        taskEXIT_CRITICAL();
     }
 
     template<TopicDef TopicT, size_t QueueDepth>
@@ -120,16 +108,28 @@ public:
         static_assert(TopicT::kId < MaxTopics, "topic id exceeds bus topic table size");
         static_assert(sizeof(typename TopicT::PayloadT) <= MaxPayloadBytes,
                       "payload type exceeds bus max payload size");
-        return sub_impl(TopicT::kId, queue.native_handle(), detail::DeliveryMode::kQueue);
+
+        constexpr detail::SubscriptionNode::DeliverFn deliver =
+            +[](void *sink, const void *msg) noexcept {
+                auto *q = static_cast<Queue<TopicT, QueueDepth> *>(sink);
+                (void)q->try_send(*static_cast<const Message<TopicT> *>(msg));
+            };
+        return sub_impl(TopicT::kId, &queue, deliver);
     }
 
     template<TopicDef TopicT>
-    [[nodiscard]] ErrStatus sub_overwrite(OverwriteQueue<TopicT>& queue)
+    [[nodiscard]] ErrStatus sub_overwrite(OverwriteQueue<TopicT>& signal)
     {
         static_assert(TopicT::kId < MaxTopics, "topic id exceeds bus topic table size");
         static_assert(sizeof(typename TopicT::PayloadT) <= MaxPayloadBytes,
                       "payload type exceeds bus max payload size");
-        return sub_impl(TopicT::kId, queue.native_handle(), detail::DeliveryMode::kOverwrite);
+
+        constexpr detail::SubscriptionNode::DeliverFn deliver =
+            +[](void *sink, const void *msg) noexcept {
+                auto *s = static_cast<OverwriteQueue<TopicT> *>(sink);
+                (void)s->signal(*static_cast<const Message<TopicT> *>(msg));
+            };
+        return sub_impl(TopicT::kId, &signal, deliver);
     }
 
     template<TopicDef TopicT>
@@ -139,31 +139,22 @@ public:
         static_assert(sizeof(typename TopicT::PayloadT) <= MaxPayloadBytes,
                       "payload type exceeds bus max payload size");
 
-        auto* curr = topics_.heads[TopicT::kId];
+        auto *curr = topics_.heads[TopicT::kId];
         if (curr == nullptr)
             return ErrStatus::kOk;
 
-        Message<TopicT> msg{
+        const Message<TopicT> msg{
             .header = MessageHeader{
                 .topic = TopicT::kId,
-                .from_task = xTaskGetCurrentTaskHandle(),
-                .timestamp_ticks = xTaskGetTickCount(),
+                .from_fiber = ecr::current_fiber_context(),
+                .timestamp = ecr::Clock::now(),
             },
             .payload = payload,
         };
 
         while (curr != nullptr)
         {
-            // NOLINTNEXTLINE
-            switch (curr->mode)
-            {
-            case detail::DeliveryMode::kQueue:
-                static_cast<void>(xQueueSend(curr->queue, &msg, 0));
-                break;
-            case detail::DeliveryMode::kOverwrite:
-                static_cast<void>(xQueueOverwrite(curr->queue, &msg));
-                break;
-            }
+            curr->deliver(curr->sink, &msg);
             curr = curr->next;
         }
 
@@ -171,7 +162,8 @@ public:
     }
 
     template<TopicDef TopicT>
-    [[nodiscard]] std::expected<void, ErrStatus> pub_expected(const typename TopicT::PayloadT& payload)
+    [[nodiscard]] std::expected<void, ErrStatus> pub_expected(
+        const typename TopicT::PayloadT& payload)
     {
         auto err = pub<TopicT>(payload);
         if (err != ErrStatus::kOk)
@@ -180,52 +172,46 @@ public:
     }
 
 private:
-    [[nodiscard]] detail::SubscriptionNode* alloc_free_sub_node()
+    [[nodiscard]] detail::SubscriptionNode *alloc_free_sub_node()
     {
         for (auto& node : sub_pool_)
         {
             if (!node.used)
             {
                 node.used = true;
+                node.sink = nullptr;
+                node.deliver = nullptr;
                 node.next = nullptr;
-                node.queue = nullptr;
-                node.mode = detail::DeliveryMode::kQueue;
                 return &node;
             }
         }
         return nullptr;
     }
 
-    [[nodiscard]] ErrStatus sub_impl(uint16_t topic, QueueHandle_t queue, detail::DeliveryMode mode)
+    [[nodiscard]] ErrStatus sub_impl(
+        uint16_t topic, void *sink, detail::SubscriptionNode::DeliverFn deliver)
     {
-        if (topic >= MaxTopics || queue == nullptr)
+        if (topic >= MaxTopics || sink == nullptr || deliver == nullptr)
             return ErrStatus::kInvalidArg;
 
-        taskENTER_CRITICAL();
+        const ecr::port::CriticalSection cs;
 
-        auto*& head = topics_.heads[topic];
-        for (auto* curr = head; curr != nullptr; curr = curr->next)
+        auto *&head = topics_.heads[topic];
+        for (auto *curr = head; curr != nullptr; curr = curr->next)
         {
-            if (curr->queue == queue)
-            {
-                taskEXIT_CRITICAL();
+            if (curr->sink == sink)
                 return ErrStatus::kOk;
-            }
         }
 
-        auto* node = alloc_free_sub_node();
+        auto *node = alloc_free_sub_node();
         if (node == nullptr)
-        {
-            taskEXIT_CRITICAL();
             return ErrStatus::kNoMem;
-        }
 
-        node->queue = queue;
-        node->mode = mode;
+        node->sink = sink;
+        node->deliver = deliver;
         node->next = head;
         head = node;
 
-        taskEXIT_CRITICAL();
         return ErrStatus::kOk;
     }
 
@@ -237,4 +223,4 @@ Bus<>& get_default_bus();
 
 } // namespace hermes
 
-#endif //GARNET_HERMES_H
+#endif // GARNET_HERMES_H
