@@ -5,9 +5,9 @@
 #define GARNET_PRIORITIES_H
 
 #include <cstdint>
+#include "base/coro/executor.h"
 
-// A unified priority registry that combines NVIC priority and
-// FreeRTOS priority.
+// A unified priority registry that combines NVIC and fiber priority.
 enum class Priority : uint8_t
 {
     kIdle = 0,
@@ -19,7 +19,7 @@ enum class Priority : uint8_t
     kJanus = 15,
     kInitAndSpawn = 18,
 
-    kTaskBoundary = 32,
+    kFiberBoundary = ecr::Executor::kMaxPriorities,
     kIrqBoundary = 100,
     // IRQ priorities defined here are abstract values ONLY represents
     // their relative priority, and the numerical value does NOT have any
@@ -27,7 +27,7 @@ enum class Priority : uint8_t
 
     kCtrloopIrq = 200
 };
-static_assert(Priority::kIrqBoundary > Priority::kTaskBoundary,
+static_assert(Priority::kIrqBoundary > Priority::kFiberBoundary,
     "overlap between irq priorities and task priorities");
 
 template<Priority PRI>
@@ -38,9 +38,9 @@ struct PriorityTraits
         return PRI > Priority::kIrqBoundary;
     }
 
-    constexpr static bool is_task()
+    constexpr static bool is_fiber()
     {
-        return PRI < Priority::kTaskBoundary;
+        return PRI < Priority::kFiberBoundary;
     }
 
     constexpr static uint8_t as_u8()

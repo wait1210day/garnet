@@ -186,7 +186,7 @@ public:
     template<Priority PRI>
     [[nodiscard]] std::optional<T> load(ecr::Duration timeout) const
     {
-        static_assert(PriorityTraits<PRI>::is_task(), "irq handlers must not call this function");
+        static_assert(PriorityTraits<PRI>::is_fiber(), "irq handlers must not call this function");
         static_assert(PRI < WRITER_PRI, "reader priority must lower than writer's");
 
         T local;
