@@ -15,7 +15,6 @@
 #include "services/hermes_messages.h"
 #include "services/janus.h"
 
-#include <filesystem>
 
 namespace
 {
