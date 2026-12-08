@@ -6,9 +6,6 @@
 
 #include "stm32g4xx_ll_cortex.h"
 
-#include "FreeRTOS.h"
-#include "task.h"
-
 #include "base/panic.h"
 #include "base/panic_init.h"
 
@@ -298,25 +295,11 @@ extern "C" [[gnu::used]] void mm_fault_handler(const uint32_t *stack_frame, uint
     bool mmfar_valid = (mmfsr & SCB_CFSR_MMARVALID_Msk) != 0;
     uint32_t fault_addr = mmfar_valid ? SCB->MMFAR : 0;
 
-    const char *task_name = "<none>";
-    if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED)
-    {
-        if (TaskHandle_t task = xTaskGetCurrentTaskHandle())
-            task_name = pcTaskGetName(task);
-    }
-    if (!task_name)
-        task_name = "<failed to get>";
-    else if (task_name[0] == '\0')
-        task_name = "<empty>";
-
     if (g_res.ready)
     {
         auto *uart = g_res.config.uart;
 
         panic_uart_transmit(uart, "panic: memory protection exception\r\n");
-        panic_uart_transmit(uart, "  task: ");
-        panic_uart_transmit(uart, task_name);
-        panic_uart_transmit(uart, "\r\n");
         panic_uart_transmit(uart, "  accessed addr: ");
         if (mmfar_valid)
         {

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 
-#include "base/critical_section.h"
 #include "base/panic.h"
 #include "drivers/ll_helper.h"
 #include "drivers/uart.h"
@@ -18,97 +17,100 @@ ErrStatus Transmitter::init(USART_TypeDef *uart, DmaChannel dma)
     GCHECK(uart && "invalid uart peripheral address");
     uart_ = uart;
     dma_ = dma;
-
-    notifier_.init();
-    mutex_.init();
+    notifier_.reset();
 
     return ErrStatus::kOk;
 }
 
-std::optional<Transmitter::Scoped> Transmitter::acquire(TickType_t timeout)
+std::optional<Transmitter::Scoped> Transmitter::try_acquire()
 {
-    if (uart_ && mutex_.try_lock_for(timeout))
-        return Scoped{this};
+    if (!uart_)
+        return std::nullopt;
+    if (auto guard = mutex_.try_lock())
+        return Scoped{this, std::move(*guard)};
     return std::nullopt;
 }
 
-ErrStatus Transmitter::transmit(std::span<const uint8_t> data, XferMethod method,
-                                TickType_t timeout)
+ecr::Task<Transmitter::Scoped> Transmitter::acquire()
+{
+    GCHECK(uart_ && "uart transmitter not initialized");
+    auto guard = co_await mutex_.lock();
+    co_return Scoped{this, std::move(guard)};
+}
+
+ecr::Task<std::optional<Transmitter::Scoped>> Transmitter::acquire(ecr::Duration timeout)
+{
+    if (!uart_)
+        co_return std::nullopt;
+    if (auto guard = co_await mutex_.try_lock_for(timeout))
+        co_return Scoped{this, std::move(*guard)};
+    co_return std::nullopt;
+}
+
+ecr::Task<ErrStatus> Transmitter::transmit(
+    std::span<const uint8_t> data, XferMethod method, ecr::Duration timeout)
 {
     if (data.empty())
-        return ErrStatus::kOk;
-    // non-blocking transfer is impossible on asynchronous peripheral,
+        co_return ErrStatus::kOk;
+    // Non-blocking transfer is impossible on an asynchronous peripheral,
     // no matter if it is polling method or DMA method.
-    if (timeout == 0)
-        return ErrStatus::kTimeout;
+    if (timeout <= ecr::Duration::zero())
+        co_return ErrStatus::kTimeout;
 
     if (method != XferMethod::kPolling && method != XferMethod::kDMA)
-        return ErrStatus::kInvalidArg;
+        co_return ErrStatus::kInvalidArg;
     if (method == XferMethod::kDMA)
     {
         if (data.size_bytes() > 0xffff)
-            return ErrStatus::kUnsupported;
+            co_return ErrStatus::kUnsupported;
         if (!dma_.instance)
-            return ErrStatus::kUnsupported;
+            co_return ErrStatus::kUnsupported;
     }
 
-    // acquire the lock
     if (method == XferMethod::kDMA)
-        return transmit_dma(data, timeout);
+        co_return co_await transmit_dma(data, timeout);
     if (method == XferMethod::kPolling)
-        return transmit_poll(data, timeout);
+        co_return co_await transmit_poll(data, timeout);
 
     panic::unreachable_code();
 }
 
-ErrStatus Transmitter::transmit_poll(std::span<const uint8_t> data, TickType_t timeout)
+ecr::Task<ErrStatus> Transmitter::transmit_poll(
+    std::span<const uint8_t> data, ecr::Duration timeout)
 {
-    const TickType_t start_tick = xTaskGetTickCount();
-    TickType_t last_delay_tick = start_tick;
+    const ecr::Instant deadline = ecr::Clock::now() + timeout;
 
     for (uint8_t byte : data)
     {
-        for (;;)
+        while (!LL_USART_IsActiveFlag_TXE_TXFNF(uart_))
         {
-            const TickType_t now = xTaskGetTickCount();
-            if (timeout != portMAX_DELAY && now - start_tick >= timeout)
-                return ErrStatus::kTimeout;
-
-            // Bound continuous polling to one tick so lower-priority tasks run.
-            if (now != last_delay_tick)
-            {
-                vTaskDelay(1);
-                last_delay_tick = xTaskGetTickCount();
-                continue;
-            }
-
-            if (LL_USART_IsActiveFlag_TXE_TXFNF(uart_))
-                break;
-            taskYIELD();
+            if (ecr::Clock::now() >= deadline)
+                co_return ErrStatus::kTimeout;
+            co_await ecr::yield();
         }
 
         LL_USART_TransmitData8(uart_, byte);
     }
 
     // The USART has accepted the final byte; wait_flush() waits for the TX pin.
-    return ErrStatus::kOk;
+    co_return ErrStatus::kOk;
 }
 
-ErrStatus Transmitter::transmit_dma(std::span<const uint8_t> data, TickType_t timeout)
+ecr::Task<ErrStatus> Transmitter::transmit_dma(
+    std::span<const uint8_t> data, ecr::Duration timeout)
 {
-    // drain an ISR completion that raced with the preceding timeout
-    (void) notifier_.take(0);
+    // Drain an ISR completion that raced with the preceding timeout.
+    notifier_.reset();
 
-    dma_transfer_error_.store(false, std::memory_order_relaxed);
-
-    // Prepare DMA transfer
+    // Prepare DMA transfer.
     LL_DMA_DisableChannel(dma_.instance, dma_.channel);
     LL_DMA_DisableIT_HT(dma_.instance, dma_.channel);
     llhelper::dma_clear_intr_flags(dma_.instance, dma_.channel);
 
     const uint32_t periph_addr = LL_USART_DMA_GetRegAddr(uart_, LL_USART_DMA_REG_DATA_TRANSMIT);
     LL_DMA_SetPeriphAddress(dma_.instance, dma_.channel, periph_addr);
-    LL_DMA_SetMemoryAddress(dma_.instance, dma_.channel,
+    LL_DMA_SetMemoryAddress(
+        dma_.instance, dma_.channel,
         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data.data())));
     LL_DMA_SetDataLength(dma_.instance, dma_.channel, data.size_bytes());
 
@@ -121,7 +123,7 @@ ErrStatus Transmitter::transmit_dma(std::span<const uint8_t> data, TickType_t ti
     LL_DMA_EnableChannel(dma_.instance, dma_.channel);
     LL_USART_EnableDMAReq_TX(uart_);
 
-    const bool acquired = notifier_.take(timeout);
+    const std::optional<ErrStatus> result = co_await notifier_.wait_for(timeout);
 
     LL_USART_DisableDMAReq_TX(uart_);
     LL_DMA_DisableChannel(dma_.instance, dma_.channel);
@@ -129,87 +131,78 @@ ErrStatus Transmitter::transmit_dma(std::span<const uint8_t> data, TickType_t ti
     LL_DMA_DisableIT_TE(dma_.instance, dma_.channel);
     llhelper::dma_clear_intr_flags(dma_.instance, dma_.channel);
 
-    if (!acquired)
+    if (!result.has_value())
     {
-        // flush the fifo to prevent spitting corrupted data in the
+        // Flush the FIFO to prevent spitting corrupted data in the
         // next transfer request.
         if (LL_USART_IsEnabledFIFO(uart_))
             LL_USART_RequestTxDataFlush(uart_);
 
-        return ErrStatus::kTimeout;
+        co_return ErrStatus::kTimeout;
     }
 
-    std::atomic_signal_fence(std::memory_order_acquire);
-    if (dma_transfer_error_.load(std::memory_order_relaxed))
+    if (*result != ErrStatus::kOk)
     {
         if (LL_USART_IsEnabledFIFO(uart_))
             LL_USART_RequestTxDataFlush(uart_);
-        return ErrStatus::kFail;
+        co_return *result;
     }
 
-    return ErrStatus::kOk;
+    co_return ErrStatus::kOk;
 }
 
-ErrStatus Transmitter::wait_flush(TickType_t timeout)
+ecr::Task<ErrStatus> Transmitter::wait_flush(ecr::Duration timeout)
 {
     {
-        const TaskCriticalSection critical;
+        const ecr::port::CriticalSection cs;
 
-        // DMA and USART completion share this semaphore under the transmitter lock.
+        // DMA and USART completion share this signal under the transmitter lock.
         // A DMA IRQ may have completed just after transmit_dma() timed out.
-        (void) notifier_.take(0);
+        notifier_.reset();
 
         if (LL_USART_IsActiveFlag_TC(uart_))
-            return ErrStatus::kOk;
-        if (timeout == 0)
-            return ErrStatus::kTimeout;
+            co_return ErrStatus::kOk;
+        if (timeout <= ecr::Duration::zero())
+            co_return ErrStatus::kTimeout;
 
         LL_USART_EnableIT_TC(uart_);
     }
 
-    (void) notifier_.take(timeout);
+    (void)co_await notifier_.wait_for(timeout);
 
-    const TaskCriticalSection critical;
+    const ecr::port::CriticalSection cs;
     LL_USART_DisableIT_TC(uart_);
-    // TC may have become set as the semaphore wait timed out.
-    return LL_USART_IsActiveFlag_TC(uart_) ? ErrStatus::kOk : ErrStatus::kTimeout;
+    // TC may have become set as the signal wait timed out.
+    co_return LL_USART_IsActiveFlag_TC(uart_) ? ErrStatus::kOk : ErrStatus::kTimeout;
 }
 
-void Transmitter::on_usart_irq(uint32_t isr, uint32_t cr1, BaseType_t& wake)
+void Transmitter::on_usart_irq(uint32_t isr, uint32_t cr1)
 {
     if (!(cr1 & USART_CR1_TCIE) || !(isr & USART_ISR_TC))
         return;
 
     LL_USART_DisableIT_TC(uart_);
-    notifier_.give_from_isr(wake);
+    notifier_.signal(ErrStatus::kOk);
 }
 
-void Transmitter::on_tx_dma_irq(BaseType_t& wake)
+void Transmitter::on_tx_dma_irq()
 {
     DMA_TypeDef *dma = dma_.instance;
     const uint32_t channel = dma_.channel;
 
-    // this function "normalize" any provided channel flags to a fixed channel 1,
-    // so use `DMA_ISR_xxIF1` to determine a specific flag.
+    // This helper normalizes any provided channel flags to channel 1 bit positions,
+    // so use `DMA_ISR_xxIF1` to test a specific flag.
     const uint32_t flags = llhelper::dma_get_intr_flags(dma, channel);
     llhelper::dma_clear_intr_flags(dma, channel);
 
     if ((flags & DMA_ISR_TEIF1) && LL_DMA_IsEnabledIT_TE(dma, channel))
     {
-        // transfer error
-        dma_transfer_error_.store(true, std::memory_order_relaxed);
+        notifier_.signal(ErrStatus::kFail);
     }
     else if ((flags & DMA_ISR_TCIF1) && LL_DMA_IsEnabledIT_TC(dma, channel))
     {
-        // transfer completion
-        dma_transfer_error_.store(false, std::memory_order_relaxed);
+        notifier_.signal(ErrStatus::kOk);
     }
-    else
-        return;
-
-    std::atomic_signal_fence(std::memory_order_release);
-
-    notifier_.give_from_isr(wake);
 }
 
 ErrStatus Receiver::init(USART_TypeDef *uart, DmaChannel dma)
@@ -218,25 +211,31 @@ ErrStatus Receiver::init(USART_TypeDef *uart, DmaChannel dma)
 
     uart_ = uart;
     dma_ = dma;
-    mutex_.init();
-    notifier_.init();
+    notifier_.reset();
+    dma_read_pos_ = 0;
+    ring_head_ = 0;
+    ring_tail_ = 0;
+    ring_count_ = 0;
+    error_ = Status::kOk;
 
-    // prepare DMA transfer
+    // Prepare DMA transfer.
     LL_DMA_DisableChannel(dma.instance, dma.channel);
     LL_DMA_DisableIT_HT(dma.instance, dma.channel);
     llhelper::dma_clear_intr_flags(dma.instance, dma.channel);
 
-    LL_DMA_SetPeriphAddress(dma.instance, dma.channel,
-                            LL_USART_DMA_GetRegAddr(uart, LL_USART_DMA_REG_DATA_RECEIVE));
-    LL_DMA_SetMemoryAddress(dma.instance, dma.channel,
-                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dma_buffer_.data())));
+    LL_DMA_SetPeriphAddress(
+        dma.instance, dma.channel,
+        LL_USART_DMA_GetRegAddr(uart, LL_USART_DMA_REG_DATA_RECEIVE));
+    LL_DMA_SetMemoryAddress(
+        dma.instance, dma.channel,
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dma_buffer_.data())));
     LL_DMA_SetDataLength(dma.instance, dma.channel, kDmaSize);
 
     LL_DMA_EnableIT_HT(dma.instance, dma.channel);
     LL_DMA_EnableIT_TC(dma.instance, dma.channel);
     LL_DMA_EnableIT_TE(dma.instance, dma.channel);
 
-    // prepare USART peripheral
+    // Prepare USART peripheral.
     LL_USART_RequestRxDataFlush(uart);
     LL_USART_ClearFlag_IDLE(uart);
     LL_USART_ClearFlag_ORE(uart);
@@ -255,29 +254,50 @@ ErrStatus Receiver::init(USART_TypeDef *uart, DmaChannel dma)
     return ErrStatus::kOk;
 }
 
-std::optional<Receiver::Scoped> Receiver::acquire(TickType_t timeout)
+std::optional<Receiver::Scoped> Receiver::try_acquire()
 {
-    if (uart_ && mutex_.try_lock_for(timeout))
-        return Scoped{this};
+    if (!uart_)
+        return std::nullopt;
+    if (auto guard = mutex_.try_lock())
+        return Scoped{this, std::move(*guard)};
     return std::nullopt;
 }
 
-Receiver::ReadResult Receiver::read_some(std::span<uint8_t> data, TickType_t timeout)
+ecr::Task<Receiver::Scoped> Receiver::acquire()
+{
+    GCHECK(uart_ && "uart receiver not initialized");
+    auto guard = co_await mutex_.lock();
+    co_return Scoped{this, std::move(guard)};
+}
+
+ecr::Task<std::optional<Receiver::Scoped>> Receiver::acquire(ecr::Duration timeout)
+{
+    if (!uart_)
+        co_return std::nullopt;
+    if (auto guard = co_await mutex_.try_lock_for(timeout))
+        co_return Scoped{this, std::move(*guard)};
+    co_return std::nullopt;
+}
+
+ecr::Task<Receiver::ReadResult> Receiver::read_some(
+    std::span<uint8_t> data, std::optional<ecr::Duration> timeout)
 {
     if (data.empty())
-        return {0, Status::kInvalidArg};
+        co_return ReadResult{0, Status::kInvalidArg};
 
-    const TickType_t start = xTaskGetTickCount();
+    const ecr::Instant deadline = timeout.has_value()
+        ? (ecr::Clock::now() + *timeout)
+        : ecr::Instant::max();
+
     for (;;)
     {
-        TickType_t remaining = portMAX_DELAY;
         {
-            const TaskCriticalSection critical;
+            const ecr::port::CriticalSection cs;
             if (error_ != Status::kOk)
             {
                 const Status error = error_;
                 error_ = Status::kOk;
-                return {0, error};
+                co_return ReadResult{0, error};
             }
 
             if (ring_count_ > 0)
@@ -289,34 +309,32 @@ Receiver::ReadResult Receiver::read_some(std::span<uint8_t> data, TickType_t tim
                     std::copy_n(ring_.data(), count - first, data.data() + first);
                 ring_tail_ = (ring_tail_ + count) % kRingSize;
                 ring_count_ -= count;
-                return {count, Status::kOk};
+                co_return ReadResult{count, Status::kOk};
             }
 
             // Drain a notification after consuming all previously available data.
-            (void) notifier_.take(0);
+            notifier_.reset();
 
-            if (timeout != portMAX_DELAY)
-            {
-                const TickType_t elapsed = xTaskGetTickCount() - start;
-                if (elapsed >= timeout)
-                    return {0, Status::kTimeout};
-                remaining = timeout - elapsed;
-            }
+            if (timeout.has_value() && ecr::Clock::now() >= deadline)
+                co_return ReadResult{0, Status::kTimeout};
         }
 
-        (void) notifier_.take(remaining);
+        if (timeout.has_value())
+            (void)co_await notifier_.wait_until(deadline);
+        else
+            co_await notifier_.wait();
     }
 }
 
-void Receiver::set_error(Status error, BaseType_t& wake)
+void Receiver::set_error(Status error)
 {
     if (error_ == Status::kOk)
         error_ = error;
     ring_head_ = ring_tail_ = ring_count_ = 0;
-    notifier_.give_from_isr(wake);
+    notifier_.signal();
 }
 
-void Receiver::sync_dmabuf_to_ringbuf(uint32_t flags, BaseType_t& wake)
+void Receiver::sync_dmabuf_to_ringbuf(uint32_t flags)
 {
     const size_t remaining = LL_DMA_GetDataLength(dma_.instance, dma_.channel);
     const size_t position = (kDmaSize - remaining) % kDmaSize;
@@ -335,14 +353,14 @@ void Receiver::sync_dmabuf_to_ringbuf(uint32_t flags, BaseType_t& wake)
         ((milestones & DMA_ISR_TCIF1) && !wrapped))
     {
         dma_read_pos_ = position;
-        set_error(Status::kOverflow, wake);
+        set_error(Status::kOverflow);
         return;
     }
 
     if (count > kRingSize - ring_count_)
     {
         dma_read_pos_ = position;
-        set_error(Status::kOverflow, wake);
+        set_error(Status::kOverflow);
         return;
     }
 
@@ -351,7 +369,8 @@ void Receiver::sync_dmabuf_to_ringbuf(uint32_t flags, BaseType_t& wake)
     size_t dma_pos = dma_read_pos_;
     while (copied < count)
     {
-        const size_t chunk = std::min(count - copied,
+        const size_t chunk = std::min(
+            count - copied,
             std::min(kDmaSize - dma_pos, kRingSize - ring_head_));
         std::copy_n(dma_buffer_.data() + dma_pos, chunk, ring_.data() + ring_head_);
         dma_pos = (dma_pos + chunk) % kDmaSize;
@@ -361,7 +380,7 @@ void Receiver::sync_dmabuf_to_ringbuf(uint32_t flags, BaseType_t& wake)
     ring_count_ += count;
     dma_read_pos_ = position;
     if (count != 0)
-        notifier_.give_from_isr(wake);
+        notifier_.signal();
 }
 
 void Receiver::restart_dma()
@@ -380,7 +399,7 @@ void Receiver::restart_dma()
     LL_USART_EnableDMAReq_RX(uart_);
 }
 
-void Receiver::on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3, BaseType_t& wake)
+void Receiver::on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3)
 {
     const uint32_t errors = isr & (USART_ISR_ORE | USART_ISR_FE |
                                    USART_ISR_NE | USART_ISR_PE);
@@ -405,7 +424,7 @@ void Receiver::on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3, BaseType_t
         if (isr & USART_ISR_IDLE)
             LL_USART_ClearFlag_IDLE(uart_);
 
-        set_error(error, wake);
+        set_error(error);
         restart_dma();
         return;
     }
@@ -418,25 +437,29 @@ void Receiver::on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3, BaseType_t
         llhelper::dma_clear_intr_flags(dma_.instance, dma_.channel);
         if (flags & DMA_ISR_TEIF1)
         {
-            set_error(Status::kDma, wake);
+            set_error(Status::kDma);
             restart_dma();
         }
         else
-            sync_dmabuf_to_ringbuf(flags, wake);
+        {
+            sync_dmabuf_to_ringbuf(flags);
+        }
     }
 }
 
-void Receiver::on_rx_dma_irq(BaseType_t& wake)
+void Receiver::on_rx_dma_irq()
 {
     const uint32_t flags = llhelper::dma_get_intr_flags(dma_.instance, dma_.channel);
     llhelper::dma_clear_intr_flags(dma_.instance, dma_.channel);
     if (flags & DMA_ISR_TEIF1)
     {
-        set_error(Status::kDma, wake);
+        set_error(Status::kDma);
         restart_dma();
     }
     else if (flags & (DMA_ISR_HTIF1 | DMA_ISR_TCIF1))
-        sync_dmabuf_to_ringbuf(flags, wake);
+    {
+        sync_dmabuf_to_ringbuf(flags);
+    }
 }
 
 ErrStatus Port::init(const Config& config)
@@ -463,10 +486,8 @@ void Port::on_usart_irq()
     const uint32_t isr = uart_->ISR;
     const uint32_t cr1 = uart_->CR1;
     const uint32_t cr3 = uart_->CR3;
-    BaseType_t wake = pdFALSE;
-    rx_.on_usart_irq(isr, cr1, cr3, wake);
-    tx_.on_usart_irq(isr, cr1, wake);
-    portYIELD_FROM_ISR(wake);
+    rx_.on_usart_irq(isr, cr1, cr3);
+    tx_.on_usart_irq(isr, cr1);
 }
 
 void Port::on_tx_dma_irq()
@@ -474,9 +495,7 @@ void Port::on_tx_dma_irq()
     if (!uart_)
         return;
 
-    BaseType_t wake = pdFALSE;
-    tx_.on_tx_dma_irq(wake);
-    portYIELD_FROM_ISR(wake);
+    tx_.on_tx_dma_irq();
 }
 
 void Port::on_rx_dma_irq()
@@ -484,9 +503,7 @@ void Port::on_rx_dma_irq()
     if (!uart_)
         return;
 
-    BaseType_t wake = pdFALSE;
-    rx_.on_rx_dma_irq(wake);
-    portYIELD_FROM_ISR(wake);
+    rx_.on_rx_dma_irq();
 }
 
 } // namespace uart

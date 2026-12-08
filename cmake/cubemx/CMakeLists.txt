@@ -33,7 +33,6 @@ set(cubemx_board_sources
     Src/crc.c
     Src/stm32g4xx_it.c
     Src/stm32g4xx_hal_msp.c
-    Src/stm32g4xx_hal_timebase_tim.c
     Src/sysmem.c
     Src/syscalls.c
 )
@@ -41,8 +40,6 @@ set(cubemx_driver_sources
     Src/system_stm32g4xx.c
     Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_ll_utils.c
     Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_ll_exti.c
-    Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_hal_tim.c
-    Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_hal_tim_ex.c
     Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_ll_adc.c
     Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_ll_gpio.c
     Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_ll_dma.c

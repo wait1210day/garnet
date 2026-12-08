@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 masshiroio <masshirosora.io@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "base/panic.h"
+#include <chrono>
+
 #include "base/flags.h"
+#include "base/panic.h"
 #include "base/utils.h"
-#include "services/fumi/logger.h"
 #include "services/fumi/cmdpipe.h"
+#include "services/fumi/logger.h"
 
 namespace fumi
 {
@@ -14,32 +16,23 @@ namespace
 {
     constexpr auto kTAG = FUMI_LITERAL_STR("cmdpipe");
     using RespFlag = proto::ResponseFlag;
-} // namespace anonymous
+} // namespace
 
-ErrStatus CmdPipe::init(const Config &config)
+ErrStatus CmdPipe::init(const Config& config)
 {
-    if (!config.shared || !config.uart_rx)
+    if (!config.executor || !config.shared || !config.uart_rx)
         return ErrStatus::kInvalidArg;
 
     shared_ = config.shared;
     uart_rx_ = config.uart_rx;
 
-    task_ = xTaskCreateStatic(+[](void *param) {
-        static_cast<CmdPipe*>(param)->task_routine();
-    },
-        "fumi::cmdpipe", kStackDepth, this,
-        config.task_priority, task_stack_, &task_data_
-    );
-    if (!task_)
-    {
-        FUMI_LOGE(kTAG, "failed to create cmdpipe task");
-        return ErrStatus::kFail;
-    }
+    fiber_.emplace(fiber_arena_, "fumi::cmdpipe", config.priority);
+    fiber_->spawn(*config.executor, &CmdPipe::task_routine, this);
 
     return ErrStatus::kOk;
 }
 
-void CmdPipe::handle_frame(std::span<uint8_t> frame)
+ecr::Task<void> CmdPipe::handle_frame(std::span<uint8_t> frame)
 {
     proto::PacketReader reader(frame);
 
@@ -48,24 +41,24 @@ void CmdPipe::handle_frame(std::span<uint8_t> frame)
     auto channel = reader.read_enum<proto::Channel>();
     auto payload_len = reader.read_numeric<uint16_t>();
     if (reader.has_error())
-        return;
+        co_return;
 
     if (magic != proto::kMagic || version != proto::kVersion)
-        return;
+        co_return;
 
     if (payload_len != reader.remaining_bytes())
-        return;
+        co_return;
 
     if (channel == proto::Channel::kCmd)
     {
         if (payload_len == 0)
-            return;
+            co_return;
 
         auto opcode = reader.read_enum<proto::CmdOpcode>();
         auto transaction_id = reader.read_numeric<uint16_t>();
         auto nb_operands = reader.read_numeric<uint8_t>();
         if (reader.has_error())
-            return;
+            co_return;
 
         CmdParseInfo info{
             .reader = reader,
@@ -77,45 +70,45 @@ void CmdPipe::handle_frame(std::span<uint8_t> frame)
         switch (opcode)
         {
             case proto::CmdOpcode::kHostHello:
-                handle_cmd_host_hello(info);
+                co_await handle_cmd_host_hello(info);
                 break;
 
             case proto::CmdOpcode::kSetLevel:
-                handle_cmd_set_level(info);
+                co_await handle_cmd_set_level(info);
                 break;
 
             case proto::CmdOpcode::kGetStats:
-                handle_cmd_get_stats(info);
+                co_await handle_cmd_get_stats(info);
                 break;
 
             case proto::CmdOpcode::kPing:
-                handle_cmd_ping(info);
+                co_await handle_cmd_ping(info);
                 break;
 
             default:
                 FUMI_LOGW(kTAG, "unrecognized opcode 0x%02x", static_cast<uint8_t>(opcode));
-                send_resp_err(info.transaction_id, 0, proto::ErrCode::kInvalidOpcode);
+                co_await send_resp_err(info.transaction_id, 0, proto::ErrCode::kInvalidOpcode);
                 break;
         }
     }
 }
 
-#define READER_ZERO_REMAIN_CHECK(info)              \
-    if ((info).reader.remaining_bytes() > 0) {      \
-        send_resp_err((info).transaction_id, 0,     \
-            proto::ErrCode::kIllFormedPacket);      \
-        return;                                     \
+#define READER_ZERO_REMAIN_CHECK(info)                            \
+    if ((info).reader.remaining_bytes() > 0) {                    \
+        co_await send_resp_err((info).transaction_id, 0,          \
+            proto::ErrCode::kIllFormedPacket);                    \
+        co_return;                                                \
     }
 
-#define RESP_INVALID_OPERAND_IF(info, cond)         \
-    if (cond) {                                     \
-        send_resp_err((info).transaction_id, 0,     \
-            proto::ErrCode::kInvalidOperands);      \
-        return;                                     \
+#define RESP_INVALID_OPERAND_IF(info, cond)                       \
+    if (cond) {                                                   \
+        co_await send_resp_err((info).transaction_id, 0,          \
+            proto::ErrCode::kInvalidOperands);                    \
+        co_return;                                                \
     }
 
 
-void CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
+ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
@@ -123,10 +116,10 @@ void CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
     auto build_hash = get_build_id_sha1();
     GCHECK(build_hash.size_bytes() == 20);
 
-    send_resp(
+    co_await send_resp(
         info.transaction_id, 0,
         Flags{proto::ResponseFlag::kDone},
-        [&](proto::PacketWriter& w) {
+        [build_hash](proto::PacketWriter& w) {
             w.write_istr("Garnet");
             w.write_istr("GaN buck-boost DC/DC converter");
             return w.write_ibytes(build_hash);
@@ -134,7 +127,7 @@ void CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
     );
 }
 
-void CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
+ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 1)
 
@@ -152,11 +145,11 @@ void CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
     FUMI_LOGI(kTAG, "log level will be set to 0x%02x", static_cast<uint8_t>(level));
     get_default_logger().set_level(static_cast<proto::LogLevel>(level));
 
-    send_resp(info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
-        [&](proto::PacketWriter& w) { return true; });
+    co_await send_resp(info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
+        [](proto::PacketWriter&) { return true; });
 }
 
-void CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
+ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
@@ -164,9 +157,9 @@ void CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
     Stats stats{};
     get_default_logger().get_stats_approx(stats);
 
-    send_resp(
+    co_await send_resp(
         info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
-        [&](proto::PacketWriter& w) {
+        [stats](proto::PacketWriter& w) {
             w.write_numeric<uint32_t>(stats.sent);
             w.write_numeric<uint32_t>(stats.uart_tx_error);
             w.write_numeric<uint32_t>(stats.encode_error);
@@ -178,12 +171,12 @@ void CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
     );
 }
 
-void CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
+ecr::Task<void> CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
 
-    send_resp(
+    co_await send_resp(
         info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
         [](proto::PacketWriter& w) {
             return w.write_istr("PONG!");
@@ -192,38 +185,36 @@ void CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
 }
 
 
-[[noreturn]] void CmdPipe::task_routine()
+ecr::Task<void> CmdPipe::task_routine(CmdPipe *self)
 {
-    WireCpuCrc16 cpu_crc;
+    using namespace std::chrono_literals;
+
+    // UART receiver is exclusively used by this fiber.
+    auto rxscope = self->uart_rx_->try_acquire();
+    GCHECK(rxscope);
 
     while (true)
     {
-        auto recvbuf = frame_clctor_.writable_span();
+        auto recvbuf = self->frame_clctor_.writable_span();
         GCHECK(!recvbuf.empty() && "failed to get a writable buffer");
 
-        // UART receiver is exclusively used by this task,
-        // so we use 0 timeout for a non-blocking acquisition.
-        auto rxscope = uart_rx_->acquire(0);
-        GCHECK(rxscope);
-
-        // This function wakes us up for many reasons, like a buffer-full event,
+        // This wakes us up for many reasons, like a buffer-full event,
         // UART idle interrupt, a transport layer error, etc.
-        // But no matter what (and how long) we read, the frame collector knows
-        // the frame boundary and handles oversized frames.
-        auto read_result = rxscope->read_some(recvbuf, portMAX_DELAY);
+        // The frame collector handles frame boundaries and oversized frames.
+        auto read_result = co_await rxscope->read_some(recvbuf);
         if (read_result.status != uart::Receiver::Status::kOk)
         {
             FUMI_LOGE(kTAG, "uart rx error, reset frame collector and try again later...");
-            frame_clctor_.reset();
+            self->frame_clctor_.reset();
 
-            vTaskDelay(pdMS_TO_TICKS(500));
+            co_await ecr::delay(500ms);
             continue;
         }
         FUMI_LOGD(kTAG, "read %u bytes from uart", read_result.size);
 
-        frame_clctor_.commit_write(read_result.size);
+        self->frame_clctor_.commit_write(read_result.size);
 
-        while (auto frame = frame_clctor_.next_frame())
+        while (auto frame = self->frame_clctor_.next_frame())
         {
             uint16_t expected_crc;
             auto decoded = wire::decode_inplace(*frame, expected_crc);
@@ -242,28 +233,18 @@ void CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
                 continue;
             }
 
-            auto actual_crc = shared_->compute_crc16(0, decoded);
-            if (!actual_crc)
-            {
-                FUMI_LOGW(kTAG, "failed to acquire the CRC hw resource, fallback to cpu");
-
-                cpu_crc.reset();
-                for (uint8_t byte : decoded)
-                    cpu_crc.update(byte);
-
-                actual_crc = cpu_crc.value();
-            }
+            const uint16_t actual_crc = self->shared_->compute_crc16(decoded);
 
             FUMI_LOGD(kTAG, "got a frame, len=%u decoded_len=%u actual_crc=0x%04x expected_crc=0x%04x",
-                frame->size_bytes(), len, *actual_crc, expected_crc);
+                frame->size_bytes(), len, actual_crc, expected_crc);
 
-            if (*actual_crc != expected_crc)
+            if (actual_crc != expected_crc)
             {
                 FUMI_LOGW(kTAG, "frame dropped because of CRC");
                 continue;
             }
 
-            handle_frame(decoded);
+            co_await self->handle_frame(decoded);
         }
     }
 }

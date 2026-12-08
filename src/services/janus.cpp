@@ -1,20 +1,20 @@
 // SPDX-FileCopyrightText: 2026 masshiroio <masshirosora.io@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <chrono>
+#include <optional>
+
 #include "stm32g4xx_ll_gpio.h"
 
-#include "FreeRTOS.h"
-#include "task.h"
-
 #include "base/panic.h"
-#include "base/coroutine.h"
 #include "drivers/i2c_device.h"
-#include "drivers/i2cdev/pca9536.h"
 #include "drivers/i2cdev/mcp4728.h"
+#include "drivers/i2cdev/pca9536.h"
 #include "services/fumi/logger.h"
 #include "services/hermes_messages.h"
 #include "services/janus.h"
 
+using namespace std::chrono_literals;
 
 namespace
 {
@@ -25,8 +25,8 @@ using PcaCrPortHighBiasEn2 = pca9536::CR::P3;
 using PcaOdrPortHighBiasEn1 = pca9536::ODR::P2;
 using PcaOdrPortHighBiasEn2 = pca9536::ODR::P3;
 
-constexpr TickType_t kGdrvPwrWaitTicks = pdMS_TO_TICKS(30);
-constexpr TickType_t kHibernateTicks = pdMS_TO_TICKS(10000);
+constexpr ecr::Duration kGdrvPwrWait = 30ms;
+constexpr ecr::Duration kHibernateTimeout = 10s;
 
 // 40V is the physical design limit for both input and output due to the fully
 // symmetric topology:
@@ -79,62 +79,56 @@ constexpr mcp4728::ChConf kMcp4728ChannelConf[4]{
 };
 
 
-std::expected<mcp4728::DeviceStatus, i2c::Err>
+ecr::Task<std::expected<mcp4728::DeviceStatus, i2c::Err>>
     mcp4728_wait_por(i2c::Dev& dev)
 {
     using namespace mcp4728;
 
-    const TickType_t start_tick = xTaskGetTickCount();
-    while (xTaskGetTickCount() - start_tick < pdMS_TO_TICKS(100))
+    const ecr::Instant start = ecr::Clock::now();
+    while (ecr::Clock::now() - start < 100ms)
     {
-        auto status = dev.receive<DeviceStatus>();
+        auto status = co_await dev.receive<DeviceStatus>();
         if (!status)
         {
             FUMI_LOGE(kTAG, "mcp4728: failed to retrieve device status: %s",
                 fumi::strerr(status.error()));
-            return status;
+            co_return status;
         }
         // POR=1 means normal state.
         // Each channel has a POR state flag, but all of them are
         // the same copy of the device's global POR state flag.
         if (status->channels[0].por_flag)
-        {
-            // done
-            return status;
-        }
+            co_return status;
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        co_await ecr::delay(10ms);
     }
 
-    return std::unexpected(i2c::Err::kTimeout);
+    co_return std::unexpected(i2c::Err::kTimeout);
 }
 
-std::expected<mcp4728::DeviceStatus, i2c::Err>
+ecr::Task<std::expected<mcp4728::DeviceStatus, i2c::Err>>
     mcp4728_wait_eeprom_ready(i2c::Dev& dev)
 {
     using namespace mcp4728;
 
-    const TickType_t start_tick = xTaskGetTickCount();
-    while (xTaskGetTickCount() - start_tick < pdMS_TO_TICKS(100))
+    const ecr::Instant start = ecr::Clock::now();
+    while (ecr::Clock::now() - start < 100ms)
     {
-        auto status = dev.receive<DeviceStatus>();
+        auto status = co_await dev.receive<DeviceStatus>();
         if (!status)
         {
             FUMI_LOGE(kTAG, "mcp4728: failed to retrieve device status: %s",
                 fumi::strerr(status.error()));
-            return status;
+            co_return status;
         }
 
         if (status->channels[0].is_ready)
-        {
-            // done
-            return status;
-        }
+            co_return status;
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        co_await ecr::delay(10ms);
     }
 
-    return std::unexpected(i2c::Err::kTimeout);
+    co_return std::unexpected(i2c::Err::kTimeout);
 }
 
 bool mcp4728_verify_eeprom_config(const mcp4728::DeviceStatus& status)
@@ -153,25 +147,25 @@ bool mcp4728_verify_eeprom_config(const mcp4728::DeviceStatus& status)
     return true;
 }
 
-ErrStatus init_mcp4728_dac(i2c::Bus *bus)
+ecr::Task<ErrStatus> init_mcp4728_dac(i2c::Bus *bus)
 {
     using namespace mcp4728;
-    if (auto scoped = bus->acquire(pdMS_TO_TICKS(100)))
+    if (auto scoped = co_await bus->acquire(100ms))
     {
         FUMI_LOGI(kTAG, "mcp4728: probing device in i2c bus...");
-        if (auto err = scoped->probe(kDefaultAddr, pdMS_TO_TICKS(5)); err != i2c::Err::kOk)
+        if (auto err = co_await scoped->probe(kDefaultAddr, 5ms); err != i2c::Err::kOk)
         {
             FUMI_LOGE(kTAG, "mcp4728: failed to probe device: %s", fumi::strerr(err));
-            return ErrStatus::kFail;
+            co_return ErrStatus::kFail;
         }
         FUMI_LOGI(kTAG, "mcp4728: device probed");
 
-        i2c::Dev dev(*scoped, kDefaultAddr, XferMethod::kIRQ, pdMS_TO_TICKS(100));
+        i2c::Dev dev(*scoped, kDefaultAddr, XferMethod::kIRQ, 100ms);
 
         // query for device's current status
-        auto status = mcp4728_wait_por(dev);
+        auto status = co_await mcp4728_wait_por(dev);
         if (!status)
-            return ErrStatus::kFail;
+            co_return ErrStatus::kFail;
 
         FUMI_LOGI(kTAG, "mcp4728: normal operational, POR=%d EEPROM_RDY=%d",
             static_cast<int>(status->channels[0].por_flag),
@@ -181,19 +175,19 @@ ErrStatus init_mcp4728_dac(i2c::Bus *bus)
         {
             FUMI_LOGE(kTAG, "mcp4728: device reports eeprom not ready, "
                 "which is abnormal in initialization");
-            return ErrStatus::kFail;
+            co_return ErrStatus::kFail;
         }
 
         if (mcp4728_verify_eeprom_config(*status))
         {
             FUMI_LOGI(kTAG, "mcp4728: verified device eeprom");
-            return ErrStatus::kOk;
+            co_return ErrStatus::kOk;
         }
 
         FUMI_LOGI(kTAG, "mcp4728: writing parameters into device's eeprom");
 
         // this command will save parameters in EEPROM
-        auto seq_wr_result = dev.execute<SequentialWrite>({
+        auto seq_wr_result = co_await dev.execute<SequentialWrite>({
             .start_channel = Channel::kA,
             .update_now = true,
             .channels = {
@@ -209,109 +203,33 @@ ErrStatus init_mcp4728_dac(i2c::Bus *bus)
                 fumi::strerr(seq_wr_result.error()));
         }
 
-        status = mcp4728_wait_eeprom_ready(dev);
+        status = co_await mcp4728_wait_eeprom_ready(dev);
         if (!status)
-            return ErrStatus::kFail;
+            co_return ErrStatus::kFail;
 
         // verify parameters
         if (!mcp4728_verify_eeprom_config(*status))
         {
             FUMI_LOGE(kTAG, "mcp4728: eeprom verification failed");
-            return ErrStatus::kFail;
+            co_return ErrStatus::kFail;
         }
         FUMI_LOGI(kTAG, "mcp4728: eeprom verified");
 
-        return ErrStatus::kOk;
+        co_return ErrStatus::kOk;
     }
 
     FUMI_LOGE(kTAG, "failed to acquire onboard i2c bus");
-    return ErrStatus::kTimeout;
+    co_return ErrStatus::kTimeout;
 }
 
-ErrStatus hwovp_init(i2c::Bus *bus)
+ecr::Task<ErrStatus> hwovp_init(i2c::Bus *bus)
 {
     return init_mcp4728_dac(bus);
 }
 
-} // namespace anonymous
-
-ErrStatus Janus::init(const Config& config)
-{
-    if (!config.ctrl || !config.bus || !config.gdrv_pwren_port)
-        return ErrStatus::kInvalidArg;
-
-    cfg_ = config;
-    ctrl_ = config.ctrl;
-
-    q_setpoint_.init();
-
-    ErrStatus err = hwovp_init(cfg_.bus);
-    if (err != ErrStatus::kOk)
-        return err;
-
-    // Disable the gate driver's power domain.
-    // This includes the FET gate driver and high-side isolated power
-    // supply.
-    LL_GPIO_ResetOutputPin(cfg_.gdrv_pwren_port, cfg_.gdrv_pwren_pin);
-
-    // Configure PCA9536 and enable the high-side power supply
-    if (auto bus = cfg_.bus->acquire(pdMS_TO_TICKS(100)))
-    {
-        namespace d = pca9536;
-
-        i2c::Dev dev(*bus, d::kDevAddr, XferMethod::kIRQ, pdMS_TO_TICKS(100));
-        auto seq = dev.update(
-            PcaOdrPortHighBiasEn1::assign(d::Level::kHigh),
-            PcaOdrPortHighBiasEn2::assign(d::Level::kHigh)
-        ).and_then([&] {
-            return dev.update(
-                PcaCrPortHighBiasEn1::assign(d::Dir::kOut),
-                PcaCrPortHighBiasEn2::assign(d::Dir::kOut));
-        });
-
-        if (!seq.has_value())
-        {
-            FUMI_LOGE(kTAG, "failed to config pca9536 on i2c: %s",
-                      fumi::strerr(seq.error()));
-            return ErrStatus::kFail;
-        }
-    }
-    else
-    {
-        FUMI_LOGE(kTAG, "failed to acquire the onboard i2c bus");
-        return ErrStatus::kFail;
-    }
-    FUMI_LOGI(kTAG, "configured power stage: GDRV_PWR=off, HGBIAS1=on, HGBIAS2=on");
-
-    // initialize control loop
-    auto [reader, writer] = ctrl_pipe_
-        .make_transfer_pair<Priority::kCtrloopIrq, Priority::kJanus>();
-    ctrl_pipe_writer_ = std::move(writer);
-
-    err = ctrl_->init(config.ctrl_config, std::move(reader));
-    if (err != ErrStatus::kOk)
-    {
-        FUMI_LOGE(kTAG, "failed to initialize control: %s", fumi::strerr(err));
-        return err;
-    }
-    FUMI_LOGI(kTAG, "initialized control");
-
-    task_handle_ = xTaskCreateStatic(+[](void *self) {
-        static_cast<Janus*>(self)->task_routine();
-    }, "janus", kStackWords, this, config.task_priority, stack_data_, &task_data_);
-    GCHECK(task_handle_ && "failed to create task");
-
-    return ErrStatus::kOk;
-}
-
-
-namespace
-{
-
 ctrl::TargetSet eval_output_soa_protect(const msg::Setpoint& desired)
 {
     // TODO(masshiroio): implement this
-
     return {
         .outstate = desired.outstate,
         .vout = desired.vout,
@@ -319,63 +237,130 @@ ctrl::TargetSet eval_output_soa_protect(const msg::Setpoint& desired)
     };
 }
 
-} // namespace anonymous
+} // namespace
 
-coro::PollAsync Janus::power_sequence(coro::FrameStore, Janus *self)
+ErrStatus Janus::init(const Config& config)
 {
+    if (!config.executor || !config.ctrl || !config.bus || !config.gdrv_pwren_port)
+        return ErrStatus::kInvalidArg;
+
+    cfg_ = config;
+    ctrl_ = config.ctrl;
+
+    // Immediately force gate driver power domain OFF before starting the fiber.
+    LL_GPIO_ResetOutputPin(cfg_.gdrv_pwren_port, cfg_.gdrv_pwren_pin);
+
+    fiber_.emplace(fiber_arena_, "janus", config.priority);
+    fiber_->spawn(*config.executor, &Janus::fiber_routine, this);
+
+    return ErrStatus::kOk;
+}
+
+ecr::Task<ErrStatus> Janus::init_hardware()
+{
+    ErrStatus err = co_await hwovp_init(cfg_.bus);
+    if (err != ErrStatus::kOk)
+        co_return err;
+
+    // Configure PCA9536 and enable the high-side isolated power supply.
+    if (auto bus = co_await cfg_.bus->acquire(100ms))
+    {
+        namespace d = pca9536;
+
+        i2c::Dev dev(*bus, d::kDevAddr, XferMethod::kIRQ, 100ms);
+        auto res = co_await dev.update(
+            PcaOdrPortHighBiasEn1::assign(d::Level::kHigh),
+            PcaOdrPortHighBiasEn2::assign(d::Level::kHigh));
+        if (res.has_value())
+        {
+            res = co_await dev.update(
+                PcaCrPortHighBiasEn1::assign(d::Dir::kOut),
+                PcaCrPortHighBiasEn2::assign(d::Dir::kOut));
+        }
+
+        if (!res.has_value())
+        {
+            FUMI_LOGE(kTAG, "failed to config pca9536 on i2c: %s",
+                      fumi::strerr(res.error()));
+            co_return ErrStatus::kFail;
+        }
+    }
+    else
+    {
+        FUMI_LOGE(kTAG, "failed to acquire the onboard i2c bus");
+        co_return ErrStatus::kFail;
+    }
+    FUMI_LOGI(kTAG, "configured power stage: GDRV_PWR=off, HGBIAS1=on, HGBIAS2=on");
+
+    // Initialize control loop.
+    auto [reader, writer] = ctrl_pipe_
+        .make_transfer_pair<Priority::kCtrloopIrq, Priority::kJanus>();
+    ctrl_pipe_writer_ = std::move(writer);
+
+    err = ctrl_->init(cfg_.ctrl_config, std::move(reader));
+    if (err != ErrStatus::kOk)
+    {
+        FUMI_LOGE(kTAG, "failed to initialize control: %s", fumi::strerr(err));
+        co_return err;
+    }
+    FUMI_LOGI(kTAG, "initialized control");
+
+    co_return ErrStatus::kOk;
+}
+
+ecr::Task<void> Janus::fiber_routine(Janus *self)
+{
+    FUMI_LOGI(kTAG, "janus fiber started");
+
+    GCHECK_OK(co_await self->init_hardware(), "failed to initialize janus hardware");
+
     GCHECK_OK(hermes::get_default_bus().sub_overwrite(self->q_setpoint_),
               "failed to subscribe event on hermes bus");
 
-    hermes::Message<msg::Setpoint::Topic> req_sp{};
-    req_sp.payload.outstate = ctrl::OutputState::kOff;
-    req_sp.payload.vout = kDefaultVout;
-    req_sp.payload.iout = kDefaultIout;
-
     bool gdrv_enabled = false;
-    TickType_t standby_start_tick = 0;
+    ecr::Instant standby_start{};
 
-    auto gdrv_enable = [&] {
+    auto gdrv_enable = [self, &gdrv_enabled] {
         gdrv_enabled = true;
-        LL_GPIO_SetOutputPin(self->cfg_.gdrv_pwren_port,
-            self->cfg_.gdrv_pwren_pin);
+        LL_GPIO_SetOutputPin(self->cfg_.gdrv_pwren_port, self->cfg_.gdrv_pwren_pin);
     };
 
-    auto gdrv_disable = [&] {
+    auto gdrv_disable = [self, &gdrv_enabled] {
         gdrv_enabled = false;
-        LL_GPIO_ResetOutputPin(self->cfg_.gdrv_pwren_port,
-                    self->cfg_.gdrv_pwren_pin);
+        LL_GPIO_ResetOutputPin(self->cfg_.gdrv_pwren_port, self->cfg_.gdrv_pwren_pin);
     };
 
     while (true)
     {
-        TickType_t wait_ticks = portMAX_DELAY;
+        std::optional<hermes::Message<msg::Setpoint::Topic>> req_sp;
         if (gdrv_enabled)
         {
-            const TickType_t elapsed = xTaskGetTickCount() - standby_start_tick;
-            if (elapsed >= kHibernateTicks)
+            const ecr::Duration elapsed = ecr::Clock::now() - standby_start;
+            if (elapsed >= kHibernateTimeout)
             {
-                // enter hibernate state
                 gdrv_disable();
                 FUMI_LOGI(kTAG, "hibernate: gdrv power disabled");
                 continue;
             }
-            wait_ticks = kHibernateTicks - elapsed;
+            req_sp = co_await self->q_setpoint_.wait_for(kHibernateTimeout - elapsed);
+        }
+        else
+        {
+            req_sp.emplace(co_await self->q_setpoint_.wait());
         }
 
-        coro::Cond status = co_await coro::queue_recv(wait_ticks, self->q_setpoint_, req_sp);
-
-        if (status != coro::Cond::kMet)
+        if (!req_sp.has_value())
         {
-            // no messages arrived during `kHibernateTicks`
+            // No messages arrived during `kHibernateTimeout`.
             gdrv_disable();
             FUMI_LOGI(kTAG, "hibernate: gdrv power disabled");
             continue;
         }
-        if (req_sp.payload.outstate == ctrl::OutputState::kOff)
+        if (req_sp->payload.outstate == ctrl::OutputState::kOff)
             continue;
 
-        // an ON state is requested
-        const ctrl::TargetSet final_sp = eval_output_soa_protect(req_sp.payload);
+        // An ON state is requested.
+        const ctrl::TargetSet final_sp = eval_output_soa_protect(req_sp->payload);
         if (final_sp.outstate == ctrl::OutputState::kOff)
         {
             FUMI_LOGW(kTAG, "requested output (%.02fV,%.02fA) was rejected by SOA protection",
@@ -387,20 +372,16 @@ coro::PollAsync Janus::power_sequence(coro::FrameStore, Janus *self)
         {
             FUMI_LOGI(kTAG, "recovering from hibernation...");
 
-            // enable gate driver power domain, and wait for the
-            // power rail and hardware being stable.
+            // Enable gate driver power domain, and wait for the
+            // power rail and hardware to become stable.
             gdrv_enable();
 
-            const TickType_t start_tick = xTaskGetTickCount();
-            TickType_t used_ticks = 0;
+            const ecr::Instant deadline = ecr::Clock::now() + kGdrvPwrWait;
             bool request_cancelled = false;
-            while (used_ticks < kGdrvPwrWaitTicks)
+            while (ecr::Clock::now() < deadline)
             {
-                status = co_await coro::queue_recv(
-                    kGdrvPwrWaitTicks - used_ticks, self->q_setpoint_, req_sp);
-
-                if (status == coro::Cond::kMet &&
-                    req_sp.payload.outstate == ctrl::OutputState::kOff)
+                auto cancel_msg = co_await self->q_setpoint_.wait_until(deadline);
+                if (cancel_msg && cancel_msg->payload.outstate == ctrl::OutputState::kOff)
                 {
                     // Sender is ONLY allowed to cancel the output enable request,
                     // by sending an output disable request, during the power-on sequence.
@@ -409,45 +390,41 @@ coro::PollAsync Janus::power_sequence(coro::FrameStore, Janus *self)
                     request_cancelled = true;
                     break;
                 }
-
-                used_ticks = xTaskGetTickCount() - start_tick;
             }
 
             if (request_cancelled)
             {
-                FUMI_LOGI(kTAG, "output enable requested was cancelled");
+                FUMI_LOGI(kTAG, "output enable request was cancelled");
                 continue;
             }
         }
         else
         {
-            // hot start
+            // Hot start
             FUMI_LOGI(kTAG, "hot start, not in hibernation");
         }
 
-        // we are ready, submit the setpoint to control loop
+        // Ready: submit the setpoint to the control loop.
         FUMI_LOGI(kTAG, "output enabled, setpoint (%.02fV,%.02fA)", final_sp.vout, final_sp.iout);
         self->ctrl_pipe_writer_.store(final_sp);
 
         while (true)
         {
-            co_await coro::queue_recv(portMAX_DELAY, self->q_setpoint_, req_sp);
-            if (req_sp.payload.outstate != ctrl::OutputState::kOff)
+            auto active_req = co_await self->q_setpoint_.wait();
+            if (active_req.payload.outstate != ctrl::OutputState::kOff)
             {
-                // update setpoint
-                const ctrl::TargetSet update_sp = eval_output_soa_protect(req_sp.payload);
+                // Update setpoint
+                const ctrl::TargetSet update_sp = eval_output_soa_protect(active_req.payload);
                 if (update_sp.outstate == ctrl::OutputState::kOff)
-                {
-                    // rejected
                     continue;
-                }
 
-                FUMI_LOGD(kTAG, "update output setpoint (%.02fV,%.02fA)", update_sp.vout, update_sp.iout);
+                FUMI_LOGD(kTAG, "update output setpoint (%.02fV,%.02fA)",
+                    update_sp.vout, update_sp.iout);
                 self->ctrl_pipe_writer_.store(update_sp);
             }
             else
             {
-                // disable output
+                // Disable output
                 self->ctrl_pipe_writer_.store({
                     .outstate = ctrl::OutputState::kOff,
                     .vout = 0,
@@ -458,27 +435,6 @@ coro::PollAsync Janus::power_sequence(coro::FrameStore, Janus *self)
             }
         }
 
-        standby_start_tick = xTaskGetTickCount();
-    }
-}
-
-[[noreturn]] void Janus::task_routine()
-{
-    FUMI_LOGI(kTAG, "janus task has been started");
-
-    coro::PollAsync power_seq_async =
-        power_sequence(coro_frame_buf_.as_store(), this);
-
-    TickType_t last_wake_tick = xTaskGetTickCount();
-    while (true)
-    {
-        // uint32_t st = uxTaskGetStackHighWaterMark(nullptr);
-        // FUMI_LOGI(kTAG, "task stack high water mark: %lu", st);
-
-        // TODO(masshiroio): get sensor measurements and compute SOA, applying them
-        //                   to the SOA eval function.
-        power_seq_async.poll(xTaskGetTickCount());
-
-        vTaskDelayUntil(&last_wake_tick, pdMS_TO_TICKS(5));
+        standby_start = ecr::Clock::now();
     }
 }

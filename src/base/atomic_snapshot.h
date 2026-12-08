@@ -12,12 +12,10 @@
 #include <cassert>
 #include <optional>
 
-#include "FreeRTOS.h"
-#include "task.h"
-
+#include "base/coro/port.h"
 #include "base/defs.h"
-#include "base/priorities.h"
 #include "base/panic.h"
+#include "base/priorities.h"
 
 
 // Architecture assumption:
@@ -186,14 +184,14 @@ public:
     }
 
     template<Priority PRI>
-    [[nodiscard]] std::optional<T> load(TickType_t timeout) const
+    [[nodiscard]] std::optional<T> load(ecr::Duration timeout) const
     {
-        static_assert(PriorityTraits<PRI>::is_task(), "irq handlers must not call this function");
+        static_assert(PriorityTraits<PRI>::is_fiber(), "irq handlers must not call this function");
         static_assert(PRI < WRITER_PRI, "reader priority must lower than writer's");
 
         T local;
         uint32_t s1, s2;
-        TickType_t start_tick = xTaskGetTickCount(), dt = 0;
+        const ecr::Instant start = ecr::Clock::now();
 
         do
         {
@@ -208,11 +206,9 @@ public:
             std::atomic_signal_fence(std::memory_order_acq_rel);
             s2 = seq_.load(std::memory_order_relaxed);
 
-            dt = xTaskGetTickCount() - start_tick;
-
-            // If `timeout == 0`, the caller expecting a non-blocking load, we only
+            // If `timeout <= 0`, the caller expects a non-blocking load; we only
             // try once. If we got dirty data, there is no need to try again.
-        } while (s1 != s2 && dt < timeout);
+        } while (s1 != s2 && (ecr::Clock::now() - start) < timeout);
 
         if (s1 == s2)
             return local;

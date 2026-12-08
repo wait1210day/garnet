@@ -4,21 +4,18 @@
 #ifndef GARNET_FUMI_H
 #define GARNET_FUMI_H
 
-#include <cstdio>
 #include <atomic>
+#include <cstdio>
+#include <optional>
 
-#include "FreeRTOS.h"
-#include "queue.h"
-
+#include "base/coro/ecr.h"
 #include "base/defs.h"
 #include "base/err.h"
-#include "base/static_resource.h"
-#include "base/static_queue.h"
 #include "drivers/uart.h"
-#include "services/fumi/wirecodec.h"
+#include "services/fumi/hash.h"
 #include "services/fumi/protocol.h"
 #include "services/fumi/shared.h"
-#include "services/fumi/hash.h"
+#include "services/fumi/wirecodec.h"
 
 namespace fumi
 {
@@ -46,8 +43,7 @@ struct Stats
 struct Message
 {
     proto::LogLevel level;
-    // TODO(masshiroio): switch to 64bit monotonic timestamp
-    uint32_t timestamp;
+    uint64_t timestamp;
     LiteralStrId tag;
     LiteralStrId fmt;
     std::size_t nb_args;
@@ -63,24 +59,24 @@ public:
     constexpr static uint32_t kMsgMaxLen = 256;
     constexpr static uint32_t kNbSlots = 16;
     constexpr static int kTagMaxLen = 24;
-
-    // FreeRTOS task stack depth in `StackType_t` unit, not bytes
-    constexpr static uint32_t kTaskStackDepth = 384;
-    constexpr static TickType_t kNoSlotTimeout = pdMS_TO_TICKS(0);
+    constexpr static size_t kFiberArenaBytes = 1024;
 
     struct Config
     {
+        ecr::Executor *executor;
         SharedResources *shared;
-        uint16_t task_priority;
+        uint8_t priority;
     };
 
     ErrStatus init(const Config& config);
 
     void set_level(proto::LogLevel level);
 
+    // Synchronous and non-blocking: safe to call from any normal function or coroutine
+    // without `co_await`.
     // NEVER pass non-static %s strings.
     // A pointer with %p is always safe since the pointer will not be dereferenced.
-    template<typename...Args>
+    template<typename... Args>
     void log(proto::LogLevel level, LiteralStrId tag, LiteralStrId fmt, Args&&...args)
     {
         if (!ready_ || level < level_.load(std::memory_order_relaxed))
@@ -96,7 +92,7 @@ public:
         msg.level = level;
         msg.tag = tag;
         msg.fmt = fmt;
-        msg.timestamp = xTaskGetTickCount();
+        msg.timestamp = static_cast<uint64_t>(ecr::Clock::now().time_since_epoch().count());
         msg.nb_args = sizeof...(Args);
 
         constexpr std::size_t kArgsSizeBytes =
@@ -108,7 +104,7 @@ public:
 
         msg.argsbuf_len = kArgsSizeBytes;
 
-        submit_slot(slot_idx);
+        submit_slot(static_cast<uint8_t>(slot_idx));
     }
 
     // Note: approx. stats, since the data may be updated when copying
@@ -122,22 +118,20 @@ private:
     int32_t try_get_free_slot_index();
     void submit_slot(uint8_t slot_idx);
 
-    [[noreturn]] void task_routine();
+    static ecr::Task<void> task_routine(Logger *self);
 
     bool ready_{false};
     std::atomic<proto::LogLevel> level_{kDefaultLevel};
     SharedResources *shared_{nullptr};
 
-    StaticQueue<uint8_t, kNbSlots> q_ready_slot_{StaticInitOption::kDefer};
-    StaticQueue<uint8_t, kNbSlots> q_free_slot_{StaticInitOption::kDefer};
+    ecr::Queue<uint8_t, kNbSlots> q_ready_slot_{};
+    ecr::Queue<uint8_t, kNbSlots> q_free_slot_{};
 
-    TaskHandle_t task_{nullptr};
-    StaticTask_t task_data_{};
-    alignas(portBYTE_ALIGNMENT) StackType_t task_stack_[kTaskStackDepth]{};
+    ecr::StaticFiberArena<kFiberArenaBytes> fiber_arena_{};
+    std::optional<ecr::Fiber> fiber_{};
 
     Stats stats_{};
     Message slots_[kNbSlots]{};
-    alignas(4) char format_buf_[kMsgMaxLen]{};
 };
 
 Logger& get_default_logger();
@@ -156,7 +150,7 @@ namespace detail
         return "";
     }
 
-} // namespace fumi::detail
+} // namespace detail
 
 } // namespace fumi
 
@@ -199,4 +193,4 @@ namespace detail
 #define FUMI_LOGE(tag, fmt, ...) ((void)0)
 #endif // FUMI_LEVEL_ERROR
 
-#endif //GARNET_FUMI_H
+#endif // GARNET_FUMI_H

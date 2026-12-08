@@ -5,22 +5,18 @@
 #define GARNET_UART_H
 
 #include <array>
-#include <span>
-#include <atomic>
 #include <optional>
+#include <span>
+#include <utility>
 
-#include "FreeRTOS.h"
-#include "task.h"
-
-#include "stm32g4xx_ll_usart.h"
 #include "stm32g4xx_ll_dma.h"
+#include "stm32g4xx_ll_usart.h"
 
-#include "base/err.h"
+#include "base/coro/ecr.h"
 #include "base/defs.h"
-#include "base/xfer_method.h"
+#include "base/err.h"
 #include "base/panic.h"
-#include "base/static_semaphore.h"
-#include "base/static_mutex.h"
+#include "base/xfer_method.h"
 
 namespace uart
 {
@@ -47,44 +43,40 @@ public:
     public:
         GARNET_NON_COPYABLE(Scoped)
 
-        ~Scoped()
-        {
-            if (tx_)
-                tx_->mutex_.unlock();
-        }
+        ~Scoped() = default;
 
-        Scoped(Scoped&& other) noexcept : tx_(other.tx_)
-        { other.tx_ = nullptr; }
+        Scoped(Scoped&& other) noexcept
+            : tx_(std::exchange(other.tx_, nullptr))
+            , guard_(std::move(other.guard_))
+        {
+        }
 
         Scoped& operator=(Scoped&& other) noexcept
         {
             if (&other != this)
             {
-                if (tx_)
-                    tx_->mutex_.unlock();
-                tx_ = other.tx_;
-                other.tx_ = nullptr;
+                guard_ = std::move(other.guard_);
+                tx_ = std::exchange(other.tx_, nullptr);
             }
             return *this;
         }
 
         // Borrows memory `data` during transmitting (accessed by DMA if DMA method
         // is used), and the ownership of `data` is given back to caller when the
-        // function returns.
+        // returned Task completes.
         // It only guarantees that all the `data` has been TRANSFERRED to the USART
-        // peripheral, and does NOT guarantee all the data have been spitted out
-        //  (TRANSMITTED) on the UART TX wire.
-        ErrStatus transmit(std::span<const uint8_t> data, XferMethod method,
-                           TickType_t timeout)
+        // peripheral, and does NOT guarantee all the data have been shifted out
+        // (TRANSMITTED) on the UART TX wire.
+        [[nodiscard]] ecr::Task<ErrStatus> transmit(
+            std::span<const uint8_t> data, XferMethod method, ecr::Duration timeout)
         {
             GCHECK(tx_ && "invalid operation");
             return tx_->transmit(data, method, timeout);
         }
 
-        // To make sure all the data have been TRANSMITTED.
+        // Wait until all transmitted bytes have shifted out on the TX pin (USART TC).
         // Call after transmit() within the same Scoped lock acquisition.
-        // Releasing and reacquiring the lock between them is unsupported.
-        ErrStatus wait_flush(TickType_t timeout)
+        [[nodiscard]] ecr::Task<ErrStatus> wait_flush(ecr::Duration timeout)
         {
             GCHECK(tx_ && "invalid operation");
             return tx_->wait_flush(timeout);
@@ -92,31 +84,37 @@ public:
 
     private:
         friend class Transmitter;
-        explicit Scoped(Transmitter *tx) : tx_{tx} {}
+        Scoped(Transmitter *tx, ecr::Mutex::LockGuard guard) noexcept
+            : tx_(tx)
+            , guard_(std::move(guard))
+        {
+        }
 
-        Transmitter *tx_;
+        Transmitter *tx_{nullptr};
+        ecr::Mutex::LockGuard guard_;
     };
 
-    std::optional<Scoped> acquire(TickType_t timeout);
+    [[nodiscard]] std::optional<Scoped> try_acquire();
+    [[nodiscard]] ecr::Task<Scoped> acquire();
+    [[nodiscard]] ecr::Task<std::optional<Scoped>> acquire(ecr::Duration timeout);
 
 private:
     friend class Port;
 
     ErrStatus init(USART_TypeDef *uart, DmaChannel dma);
-    void on_usart_irq(uint32_t isr, uint32_t cr1, BaseType_t& wake);
-    void on_tx_dma_irq(BaseType_t& wake);
+    void on_usart_irq(uint32_t isr, uint32_t cr1);
+    void on_tx_dma_irq();
 
-    ErrStatus transmit(std::span<const uint8_t> data, XferMethod method, TickType_t timeout);
-    ErrStatus transmit_dma(std::span<const uint8_t> data, TickType_t timeout);
-    ErrStatus transmit_poll(std::span<const uint8_t> data, TickType_t timeout);
-
-    ErrStatus wait_flush(TickType_t timeout);
+    ecr::Task<ErrStatus> transmit(
+        std::span<const uint8_t> data, XferMethod method, ecr::Duration timeout);
+    ecr::Task<ErrStatus> transmit_dma(std::span<const uint8_t> data, ecr::Duration timeout);
+    ecr::Task<ErrStatus> transmit_poll(std::span<const uint8_t> data, ecr::Duration timeout);
+    ecr::Task<ErrStatus> wait_flush(ecr::Duration timeout);
 
     USART_TypeDef *uart_{nullptr};
     DmaChannel dma_{};
-    StaticMutex mutex_{StaticInitOption::kDefer};
-    StaticBinarySemaphore notifier_{StaticInitOption::kDefer};
-    std::atomic<bool> dma_transfer_error_{false};
+    ecr::Mutex mutex_{};
+    ecr::Signal<ErrStatus> notifier_{};
 };
 
 class Receiver
@@ -152,31 +150,36 @@ public:
     public:
         GARNET_NON_COPYABLE(Scoped)
 
-        ~Scoped()
-        {
-            if (rx_)
-                rx_->mutex_.unlock();
-        }
+        ~Scoped() = default;
 
-        Scoped(Scoped&& other) noexcept : rx_(other.rx_)
-        { other.rx_ = nullptr; }
+        Scoped(Scoped&& other) noexcept
+            : rx_(std::exchange(other.rx_, nullptr))
+            , guard_(std::move(other.guard_))
+        {
+        }
 
         Scoped& operator=(Scoped&& other) noexcept
         {
             if (this != &other)
             {
-                if (rx_)
-                    rx_->mutex_.unlock();
-                rx_ = other.rx_;
-                other.rx_ = nullptr;
+                guard_ = std::move(other.guard_);
+                rx_ = std::exchange(other.rx_, nullptr);
             }
             return *this;
         }
 
-        // Returns available bytes, up to data.size(). On error, data received
-        // before the error is discarded; later bytes remain available.
+        // Wait indefinitely for available bytes, up to data.size(). On error, data
+        // received before the error is discarded; later bytes remain available.
         // A line boundary is determined by the caller, not by USART IDLE.
-        ReadResult read_some(std::span<uint8_t> data, TickType_t timeout)
+        [[nodiscard]] ecr::Task<ReadResult> read_some(std::span<uint8_t> data)
+        {
+            GCHECK(rx_ && "invalid operation");
+            return rx_->read_some(data, std::nullopt);
+        }
+
+        // Timed read_some(); timeout <= 0ms checks currently buffered data without suspending.
+        [[nodiscard]] ecr::Task<ReadResult> read_some(
+            std::span<uint8_t> data, ecr::Duration timeout)
         {
             GCHECK(rx_ && "invalid operation");
             return rx_->read_some(data, timeout);
@@ -184,11 +187,19 @@ public:
 
     private:
         friend class Receiver;
-        explicit Scoped(Receiver *rx) : rx_{rx} {}
-        Receiver *rx_;
+        Scoped(Receiver *rx, ecr::Mutex::LockGuard guard) noexcept
+            : rx_(rx)
+            , guard_(std::move(guard))
+        {
+        }
+
+        Receiver *rx_{nullptr};
+        ecr::Mutex::LockGuard guard_;
     };
 
-    std::optional<Scoped> acquire(TickType_t timeout);
+    [[nodiscard]] std::optional<Scoped> try_acquire();
+    [[nodiscard]] ecr::Task<Scoped> acquire();
+    [[nodiscard]] ecr::Task<std::optional<Scoped>> acquire(ecr::Duration timeout);
 
 private:
     friend class Port;
@@ -198,19 +209,20 @@ private:
 
     ErrStatus init(USART_TypeDef *uart, DmaChannel dma);
 
-    ReadResult read_some(std::span<uint8_t> data, TickType_t timeout);
+    ecr::Task<ReadResult> read_some(
+        std::span<uint8_t> data, std::optional<ecr::Duration> timeout);
 
-    void on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3, BaseType_t& wake);
-    void on_rx_dma_irq(BaseType_t& wake);
+    void on_usart_irq(uint32_t isr, uint32_t cr1, uint32_t cr3);
+    void on_rx_dma_irq();
 
-    void sync_dmabuf_to_ringbuf(uint32_t flags, BaseType_t& wake);
-    void set_error(Status error, BaseType_t& wake);
+    void sync_dmabuf_to_ringbuf(uint32_t flags);
+    void set_error(Status error);
     void restart_dma();
 
     USART_TypeDef *uart_{nullptr};
     DmaChannel dma_{};
-    StaticMutex mutex_{StaticInitOption::kDefer};
-    StaticBinarySemaphore notifier_{StaticInitOption::kDefer};
+    ecr::Mutex mutex_{};
+    ecr::Signal<> notifier_{};
     std::array<uint8_t, kDmaSize> dma_buffer_{};
     std::array<uint8_t, kRingSize> ring_{};
     size_t dma_read_pos_{0};
@@ -259,4 +271,4 @@ private:
 
 } // namespace uart
 
-#endif //GARNET_UART_H
+#endif // GARNET_UART_H

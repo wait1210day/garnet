@@ -17,9 +17,6 @@
 
 #include "stm32g4xx_ll_dac.h"
 
-#include "FreeRTOS.h"
-#include "task.h"
-
 #include "main.h"
 
 #include "base/defs.h"

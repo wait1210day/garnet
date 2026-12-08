@@ -4,14 +4,10 @@
 #include <algorithm>
 #include <utility>
 
-#include "FreeRTOS.h"
-#include "task.h"
-
-#include "base/critical_section.h"
-#include "drivers/ll_helper.h"
 #include "drivers/i2c_bus.h"
+#include "drivers/ll_helper.h"
 
-// Reference: STM32G4 HAL libary, part of DMA and I2C peripheral
+// Reference: STM32G4 HAL library, part of DMA and I2C peripheral
 
 namespace i2c
 {
@@ -43,11 +39,11 @@ void flush_tx(I2C_TypeDef *i2c)
     LL_I2C_ClearFlag_TXE(i2c);
 }
 
-} // namespace anonymous
+} // namespace
 
 ErrStatus Bus::init(const Config& config)
 {
-    // conflict DMA instance and channel
+    // Conflict DMA instance and channel.
     if (config.tx_dma.instance &&
         config.tx_dma.instance == config.rx_dma.instance &&
         config.tx_dma.channel == config.rx_dma.channel)
@@ -64,8 +60,7 @@ ErrStatus Bus::init(const Config& config)
             return ErrStatus::kFail;
     }
 
-    bus_lock_.init();
-    completion_.init();
+    completion_.reset();
 
     tx_dma_ = config.tx_dma;
     rx_dma_ = config.rx_dma;
@@ -73,72 +68,94 @@ ErrStatus Bus::init(const Config& config)
     return ErrStatus::kOk;
 }
 
-std::optional<Bus::Scoped> Bus::acquire(TickType_t timeout)
+std::optional<Bus::Scoped> Bus::try_acquire()
 {
-    if (!i2c_ || !bus_lock_.try_lock_for(timeout))
+    if (!i2c_)
         return std::nullopt;
-    return Scoped{*this};
+    if (auto guard = bus_lock_.try_lock())
+        return Scoped{*this, std::move(*guard)};
+    return std::nullopt;
 }
 
-Err Bus::probe(uint16_t dev_addr, TickType_t timeout)
+ecr::Task<Bus::Scoped> Bus::acquire()
+{
+    GCHECK(i2c_ && "i2c bus not initialized");
+    auto guard = co_await bus_lock_.lock();
+    co_return Scoped{*this, std::move(guard)};
+}
+
+ecr::Task<std::optional<Bus::Scoped>> Bus::acquire(ecr::Duration timeout)
+{
+    if (!i2c_)
+        co_return std::nullopt;
+    if (auto guard = co_await bus_lock_.try_lock_for(timeout))
+        co_return Scoped{*this, std::move(*guard)};
+    co_return std::nullopt;
+}
+
+ecr::Task<Err> Bus::probe(uint16_t dev_addr, ecr::Duration timeout)
 {
     return transmit(dev_addr, {}, XferMethod::kIRQ, timeout);
 }
 
-Err Bus::transmit(uint16_t dev_addr, std::span<const uint8_t> txbuf,
-                  XferMethod method, TickType_t xfer_timeout)
+ecr::Task<Err> Bus::transmit(
+    uint16_t dev_addr, std::span<const uint8_t> txbuf,
+    XferMethod method, ecr::Duration xfer_timeout)
 {
     return transfer(dev_addr, txbuf, {}, method, xfer_timeout);
 }
 
-Err Bus::receive(uint16_t dev_addr, std::span<uint8_t> rxbuf,
-                 XferMethod method, TickType_t xfer_timeout)
+ecr::Task<Err> Bus::receive(
+    uint16_t dev_addr, std::span<uint8_t> rxbuf,
+    XferMethod method, ecr::Duration xfer_timeout)
 {
     if (rxbuf.empty())
-        return Err::kInvalidArg;
-    return transfer(dev_addr, {}, rxbuf, method, xfer_timeout);
+        co_return Err::kInvalidArg;
+    co_return co_await transfer(dev_addr, {}, rxbuf, method, xfer_timeout);
 }
 
-Err Bus::transmit_receive(uint16_t dev_addr, std::span<const uint8_t> txbuf,
-                                 std::span<uint8_t> rxbuf, XferMethod method,
-                                 TickType_t xfer_timeout)
+ecr::Task<Err> Bus::transmit_receive(
+    uint16_t dev_addr, std::span<const uint8_t> txbuf,
+    std::span<uint8_t> rxbuf, XferMethod method,
+    ecr::Duration xfer_timeout)
 {
     if (txbuf.empty() || rxbuf.empty())
-        return Err::kInvalidArg;
-    return transfer(dev_addr, txbuf, rxbuf, method, xfer_timeout);
+        co_return Err::kInvalidArg;
+    co_return co_await transfer(dev_addr, txbuf, rxbuf, method, xfer_timeout);
 }
 
-Err Bus::transfer(uint16_t dev_addr, std::span<const uint8_t> txbuf,
-                         std::span<uint8_t> rxbuf, XferMethod method,
-                         TickType_t xfer_timeout)
+ecr::Task<Err> Bus::transfer(
+    uint16_t dev_addr, std::span<const uint8_t> txbuf,
+    std::span<uint8_t> rxbuf, XferMethod method,
+    ecr::Duration xfer_timeout)
 {
     if (!i2c_)
-        return Err::kNotInitialized;
+        co_return Err::kNotInitialized;
 
     if (dev_addr > 0x7f)
-        return Err::kInvalidArg;
+        co_return Err::kInvalidArg;
 
     if (method == XferMethod::kDMA &&
         ((!txbuf.empty() && !tx_dma_.instance) || (!rxbuf.empty() && !rx_dma_.instance)))
-        return Err::kUnsupported;
+        co_return Err::kUnsupported;
 
-    if (xfer_timeout == 0)
-        return Err::kTimeout;
+    if (xfer_timeout <= ecr::Duration::zero())
+        co_return Err::kTimeout;
 
     {
-        const TaskCriticalSection critical;
+        const ecr::port::CriticalSection cs;
 
         if (!LL_I2C_IsEnabled(i2c_))
-            return Err::kNotInitialized;
+            co_return Err::kNotInitialized;
         if (LL_I2C_IsActiveFlag_BUSY(i2c_))
-            return Err::kBusy;
+            co_return Err::kBusy;
 
         // Drain an ISR completion that raced with the preceding timeout.
-        (void)completion_.take(0);
+        completion_.reset();
 
         LL_I2C_WriteReg(i2c_, ICR, kClearFlags);
         if (LL_I2C_IsActiveFlag_RXNE(i2c_))
-            (void) LL_I2C_ReceiveData8(i2c_);
+            (void)LL_I2C_ReceiveData8(i2c_);
         flush_tx(i2c_);
 
         tx_ = txbuf;
@@ -152,9 +169,9 @@ Err Bus::transfer(uint16_t dev_addr, std::span<const uint8_t> txbuf,
         start_chunk(reading_ ? LL_I2C_GENERATE_START_READ : LL_I2C_GENERATE_START_WRITE);
     }
 
-    (void)completion_.take(xfer_timeout);
+    (void)co_await completion_.wait_for(xfer_timeout);
 
-    const TaskCriticalSection critical;
+    const ecr::port::CriticalSection cs;
     if (active_)
     {
         // Disable DMA before returning borrowed buffers, even if no IRQ arrived.
@@ -165,7 +182,7 @@ Err Bus::transfer(uint16_t dev_addr, std::span<const uint8_t> txbuf,
     }
     tx_ = {};
     rx_ = {};
-    return result_;
+    co_return result_;
 }
 
 void Bus::start_chunk(uint32_t request)
@@ -205,8 +222,9 @@ void Bus::start_chunk(uint32_t request)
             i2c_, reading_ ? LL_I2C_DMA_REG_DATA_RECEIVE : LL_I2C_DMA_REG_DATA_TRANSMIT);
 
         LL_DMA_SetPeriphAddress(dma.instance, dma.channel, periph_addr);
-        LL_DMA_SetMemoryAddress(dma.instance, dma.channel,
-                                (reinterpret_cast<uintptr_t>(reading_ ? rx_.data() : tx_.data())));
+        LL_DMA_SetMemoryAddress(
+            dma.instance, dma.channel,
+            reinterpret_cast<uintptr_t>(reading_ ? rx_.data() : tx_.data()));
 
         LL_DMA_SetDataLength(dma.instance, dma.channel, chunk_remaining_);
 
@@ -287,15 +305,15 @@ void Bus::quiesce(bool reset)
         LL_I2C_Enable(i2c_);
 }
 
-void Bus::finish_from_isr(Err error, bool reset, BaseType_t& wake)
+void Bus::finish_from_isr(Err error, bool reset)
 {
     quiesce(reset);
     result_ = error;
     active_ = false;
-    (void)completion_.give_from_isr(wake);
+    completion_.signal();
 }
 
-bool Bus::handle_error(BaseType_t& wake)
+bool Bus::handle_error()
 {
     if (!LL_I2C_IsEnabledIT_ERR(i2c_))
         return false;
@@ -303,21 +321,21 @@ bool Bus::handle_error(BaseType_t& wake)
     // Arbitration loss has precedence: never generate STOP on another master's
     // transaction, even if a bus error is reported in the same ISR snapshot.
     if (LL_I2C_IsActiveFlag_ARLO(i2c_))
-        finish_from_isr(Err::kI2cArbitrationLost, false, wake);
+        finish_from_isr(Err::kI2cArbitrationLost, false);
     else if (LL_I2C_IsActiveFlag_BERR(i2c_))
-        finish_from_isr(Err::kI2cBus, true, wake);
+        finish_from_isr(Err::kI2cBus, true);
     else if (LL_I2C_IsActiveFlag_OVR(i2c_))
-        finish_from_isr(Err::kOverrun, true, wake);
+        finish_from_isr(Err::kOverrun, true);
     else if (LL_I2C_IsActiveSMBusFlag_TIMEOUT(i2c_))
-        finish_from_isr(Err::kTimeout, true, wake);
+        finish_from_isr(Err::kTimeout, true);
     else
         return false;
     return true;
 }
 
-void Bus::handle_event(BaseType_t& wake)
+void Bus::handle_event()
 {
-    if (handle_error(wake))
+    if (handle_error())
         return;
 
     if (LL_I2C_IsEnabledIT_NACK(i2c_) && LL_I2C_IsActiveFlag_NACK(i2c_))
@@ -355,7 +373,7 @@ void Bus::handle_event(BaseType_t& wake)
         auto error = result_;
         if (error == Err::kOk && (!tx_.empty() || !rx_.empty()))
             error = Err::kI2cUnexpectedStop;
-        finish_from_isr(error, false, wake);
+        finish_from_isr(error, false);
         return;
     }
     if (result_ != Err::kOk || !LL_I2C_IsEnabledIT_TC(i2c_))
@@ -364,14 +382,14 @@ void Bus::handle_event(BaseType_t& wake)
     if (LL_I2C_IsActiveFlag_TCR(i2c_))
     {
         if (chunk_remaining_ != 0 || (reading_ ? rx_.empty() : tx_.empty()))
-            finish_from_isr(Err::kI2cUnexpectedStop, true, wake);
+            finish_from_isr(Err::kI2cUnexpectedStop, true);
         else
             start_chunk(LL_I2C_GENERATE_NOSTARTSTOP);
     }
     else if (LL_I2C_IsActiveFlag_TC(i2c_))
     {
         if (chunk_remaining_ != 0 || reading_ || !tx_.empty() || rx_.empty())
-            finish_from_isr(Err::kI2cUnexpectedStop, true, wake);
+            finish_from_isr(Err::kI2cUnexpectedStop, true);
         else
         {
             reading_ = true;
@@ -382,24 +400,16 @@ void Bus::handle_event(BaseType_t& wake)
 
 void Bus::on_i2c_event_irq()
 {
-    BaseType_t wake = pdFALSE;
-    {
-        const IsrCriticalSection critical;
-        if (i2c_ && active_)
-            handle_event(wake);
-    }
-    portYIELD_FROM_ISR(wake);
+    const ecr::port::CriticalSection cs;
+    if (i2c_ && active_)
+        handle_event();
 }
 
 void Bus::on_i2c_error_irq()
 {
-    BaseType_t wake = pdFALSE;
-    {
-        const IsrCriticalSection critical;
-        if (i2c_ && active_)
-            (void)handle_error(wake);
-    }
-    portYIELD_FROM_ISR(wake);
+    const ecr::port::CriticalSection cs;
+    if (i2c_ && active_)
+        (void)handle_error();
 }
 
 void Bus::on_rx_dma_irq()
@@ -414,35 +424,31 @@ void Bus::on_tx_dma_irq()
 
 void Bus::handle_dma_irq(bool reading)
 {
-    BaseType_t wake = pdFALSE;
+    const ecr::port::CriticalSection cs;
+    if (i2c_ && active_ && dma_active_ && reading_ == reading)
     {
-        const IsrCriticalSection critical;
-        if (i2c_ && active_ && dma_active_ && reading_ == reading)
-        {
-            const auto dma = reading ? rx_dma_ : tx_dma_;
-            const uint32_t flags = llhelper::dma_get_intr_flags(dma.instance, dma.channel);
+        const auto dma = reading ? rx_dma_ : tx_dma_;
+        const uint32_t flags = llhelper::dma_get_intr_flags(dma.instance, dma.channel);
 
-            if ((flags & DMA_ISR_TEIF1) && LL_DMA_IsEnabledIT_TE(dma.instance, dma.channel))
-            {
-                if (!handle_error(wake))
-                    finish_from_isr(Err::kDma, true, wake);
-            }
-            else if ((flags & DMA_ISR_TCIF1) && LL_DMA_IsEnabledIT_TC(dma.instance, dma.channel))
-            {
-                stop_dma();
-                if (reading_)
-                    rx_ = rx_.subspan(chunk_remaining_);
-                else
-                    tx_ = tx_.subspan(chunk_remaining_);
-                chunk_remaining_ = 0;
-                // These flags are level-triggered: already pending STOP/TCR/TC
-                // is serviced as soon as its interrupt is enabled.
-                LL_I2C_EnableIT_TC(i2c_);
-                LL_I2C_EnableIT_STOP(i2c_);
-            }
+        if ((flags & DMA_ISR_TEIF1) && LL_DMA_IsEnabledIT_TE(dma.instance, dma.channel))
+        {
+            if (!handle_error())
+                finish_from_isr(Err::kDma, true);
+        }
+        else if ((flags & DMA_ISR_TCIF1) && LL_DMA_IsEnabledIT_TC(dma.instance, dma.channel))
+        {
+            stop_dma();
+            if (reading_)
+                rx_ = rx_.subspan(chunk_remaining_);
+            else
+                tx_ = tx_.subspan(chunk_remaining_);
+            chunk_remaining_ = 0;
+            // These flags are level-triggered: already pending STOP/TCR/TC
+            // is serviced as soon as its interrupt is enabled.
+            LL_I2C_EnableIT_TC(i2c_);
+            LL_I2C_EnableIT_STOP(i2c_);
         }
     }
-    portYIELD_FROM_ISR(wake);
 }
 
 } // namespace i2c

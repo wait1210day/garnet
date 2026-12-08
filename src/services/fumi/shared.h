@@ -6,16 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
-#include <optional>
-
-#include "FreeRTOS.h"
-
-#include "base/static_mutex.h"
+#include "base/coro/ecr.h"
 #include "drivers/uart.h"
 #include "services/fumi/crc16.h"
-#include "services/fumi/wirecodec.h"
 #include "services/fumi/protocol.h"
+#include "services/fumi/wirecodec.h"
 
 namespace fumi
 {
@@ -41,14 +38,16 @@ public:
 
     void init(const Config& config);
 
-    std::optional<uint16_t> compute_crc16(TickType_t timeout, std::span<const uint8_t> data) const;
+    // Cooperative single-threaded execution guarantees no other fiber can preempt
+    // this synchronous hardware CRC computation (must not be called from ISR).
+    [[nodiscard]] uint16_t compute_crc16(std::span<const uint8_t> data) const;
 
     template<typename F>
-    FrameError encode_send_frame(proto::Channel ch, TickType_t timeout, F&& callback)
+    ecr::Task<FrameError> encode_send_frame(proto::Channel ch, ecr::Duration timeout, F callback)
     {
-        auto tx = uart_tx_->acquire(timeout);
+        auto tx = co_await uart_tx_->acquire(timeout);
         if (!tx)
-            return FrameError::kErrAcquireLock;
+            co_return FrameError::kErrAcquireLock;
 
         proto::PacketWriter writer(std::span{
             tx_buffer_ + wire::kCobsHeadroom, wire::kMaxCobsInputBytes});
@@ -60,38 +59,35 @@ public:
         std::size_t payload_size_pos = writer.current_pos();
         writer.skip_bytes(sizeof(uint16_t));
         if (writer.has_error())
-            return FrameError::kErrSize;
+            co_return FrameError::kErrSize;
 
         // Write payload
         if (!callback(writer))
-            return FrameError::kErrSize;
+            co_return FrameError::kErrSize;
         if (writer.has_error() || writer.current_pos() > proto::kMaxFrameBytes)
-            return FrameError::kErrSize;
+            co_return FrameError::kErrSize;
 
         const std::size_t payload_size = writer.current_pos()
             - payload_size_pos - sizeof(uint16_t);
         writer.write_numeric_at<uint16_t>(payload_size, payload_size_pos);
 
         // Compute and append CRC
-        auto crc16 = compute_crc16(timeout, writer.result());
-        if (!crc16)
-            return FrameError::kErrAcquireLock;
-        writer.write_numeric<uint16_t>(*crc16);
+        const uint16_t crc16 = compute_crc16(writer.result());
+        writer.write_numeric<uint16_t>(crc16);
         GCHECK(!writer.has_error());
 
         // COBS encoding
         auto encoded = wire::encode_inplace(tx_buffer_, writer.current_pos());
         if (encoded.empty())
-            return FrameError::kErrEncode;
+            co_return FrameError::kErrEncode;
 
         // Send
-        if (tx->transmit(encoded, XferMethod::kDMA, timeout) != ErrStatus::kOk)
-            return FrameError::kErrTransport;
-        return FrameError::kOk;
+        if (co_await tx->transmit(encoded, XferMethod::kDMA, timeout) != ErrStatus::kOk)
+            co_return FrameError::kErrTransport;
+        co_return FrameError::kOk;
     }
 
 private:
-    StaticMutex crc_mutex_{StaticInitOption::kDefer};
     WireAccelCrc16 crc_;
 
     uart::Transmitter *uart_tx_{nullptr};
@@ -100,4 +96,4 @@ private:
 
 } // namespace fumi
 
-#endif //GARNET_SHARED_H
+#endif // GARNET_SHARED_H

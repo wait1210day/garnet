@@ -5,12 +5,10 @@
 #define GARNET_PRIORITIES_H
 
 #include <cstdint>
+#include "base/coro/executor.h"
 
-#include "FreeRTOS.h"
-
-// A unified priority registry that combines NVIC priority and
-// FreeRTOS priority.
-enum class Priority : uint16_t
+// A unified priority registry that combines NVIC and fiber priority.
+enum class Priority : uint8_t
 {
     kIdle = 0,
 
@@ -21,7 +19,7 @@ enum class Priority : uint16_t
     kJanus = 15,
     kInitAndSpawn = 18,
 
-    kTaskBoundary = configMAX_PRIORITIES,
+    kFiberBoundary = ecr::Executor::kMaxPriorities,
     kIrqBoundary = 100,
     // IRQ priorities defined here are abstract values ONLY represents
     // their relative priority, and the numerical value does NOT have any
@@ -29,7 +27,7 @@ enum class Priority : uint16_t
 
     kCtrloopIrq = 200
 };
-static_assert(Priority::kIrqBoundary > Priority::kTaskBoundary,
+static_assert(Priority::kIrqBoundary > Priority::kFiberBoundary,
     "overlap between irq priorities and task priorities");
 
 template<Priority PRI>
@@ -40,15 +38,14 @@ struct PriorityTraits
         return PRI > Priority::kIrqBoundary;
     }
 
-    constexpr static bool is_task()
+    constexpr static bool is_fiber()
     {
-        return PRI < Priority::kTaskBoundary;
+        return PRI < Priority::kFiberBoundary;
     }
 
-    constexpr static UBaseType_t to_freertos()
+    constexpr static uint8_t as_u8()
     {
-        static_assert(is_task(), "not a valid freertos priority");
-        return static_cast<UBaseType_t>(PRI);
+        return static_cast<uint8_t>(PRI);
     }
 };
 
