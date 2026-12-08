@@ -70,7 +70,7 @@ add_executable(garnet
     #src/base/freertos_hook.cpp
 
     src/drivers/ll_helper.cpp
-    #src/drivers/i2c_bus.cpp
+    src/drivers/i2c_bus.cpp
     src/drivers/uart.cpp
 
     src/services/fumi/wirecodec.cpp

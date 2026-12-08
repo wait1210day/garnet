@@ -28,6 +28,9 @@
 
 #include "drivers/ll_helper.h"
 #include "drivers/uart.h"
+#include "drivers/i2c_bus.h"
+#include "drivers/i2c_device.h"
+#include "drivers/i2cdev/tmp112.h"
 
 #include "services/fumi/logger.h"
 #include "services/fumi/cmdpipe.h"
@@ -57,6 +60,12 @@ uart::Port g_uart;
 UART_IRQ_HANDLER_IMPL(USART2_IRQHandler, g_uart, usart)
 UART_IRQ_HANDLER_IMPL(DMA2_Channel3_IRQHandler, g_uart, tx_dma)
 UART_IRQ_HANDLER_IMPL(DMA2_Channel4_IRQHandler, g_uart, rx_dma)
+
+i2c::Bus g_i2c_bus_onboard;
+I2C_BUS_IRQ_HANDLER_IMPL(I2C1_EV_IRQHandler, g_i2c_bus_onboard, i2c_event)
+I2C_BUS_IRQ_HANDLER_IMPL(I2C1_ER_IRQHandler, g_i2c_bus_onboard, i2c_error)
+I2C_BUS_IRQ_HANDLER_IMPL(DMA2_Channel1_IRQHandler, g_i2c_bus_onboard, tx_dma)
+I2C_BUS_IRQ_HANDLER_IMPL(DMA2_Channel2_IRQHandler, g_i2c_bus_onboard, rx_dma)
 
 fumi::SharedResources g_fumi_shared;
 fumi::CmdPipe g_fumi_cmdpipe;
@@ -96,15 +105,43 @@ void app_main()
     FUMI_LOGI(kTAG, "firmware build hash (sha1): %02x%02x%02x%02x%02x...",
         build_hash[0], build_hash[1], build_hash[2], build_hash[3], build_hash[4]);
 
+    // Onboard i2c bus driver
+    err = g_i2c_bus_onboard.init({
+        .i2c = g_periphs.i2c_onboard,
+        .tx_dma = { DMA2, LL_DMA_CHANNEL_1 },
+        .rx_dma = { DMA2, LL_DMA_CHANNEL_2 }
+    });
+    GCHECK_OK(err, "failed to initialize onboard i2c bus driver");
 
-    ecr::StaticFiber<128> blink("blink", 1);
+
+    ecr::StaticFiber<1024> read_temp("read_temp", 1);
 
     using namespace std::chrono_literals;
-    blink.spawn(g_executor, []() -> ecr::Task<void> {
+    read_temp.spawn(g_executor, []() -> ecr::Task<void> {
+        auto bus = co_await g_i2c_bus_onboard.acquire();
+        i2c::Dev tmp(bus, tmp112::addr::kVcc, XferMethod::kIRQ, 10ms);
+
+        auto res = co_await tmp.write(
+            tmp112::CR::OS::assign(0),
+            tmp112::CR::FQ::assign(tmp112::FaultQueue::k6Faults),
+            tmp112::CR::TM::assign(tmp112::ThermostatMode::kComparator),
+            tmp112::CR::SD::assign(tmp112::ShutdownMode::kContinuous),
+            tmp112::CR::RATE::assign(tmp112::ConvRate::k4Hz),
+            tmp112::CR::EM::assign(tmp112::ExtendedMode::kExtended13Bit));
+
+        if (!res)
+        {
+            FUMI_LOGE(kTAG, "failed to configure tmp112");
+            co_return;
+        }
+
         while (true)
         {
-            FUMI_LOGI(kTAG, "green led toggle...");
-            LL_GPIO_TogglePin(LED_G_GPIO_Port, LED_G_Pin);
+            if (auto reg = co_await tmp.read<tmp112::TMPR>())
+            {
+                float t = tmp112::raw_to_celsius_13bit(reg->raw());
+                FUMI_LOGI(kTAG, "tmp1 = %.02f C", t);
+            }
             co_await ecr::delay(1s);
         }
     });

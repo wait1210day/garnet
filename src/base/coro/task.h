@@ -71,7 +71,7 @@ struct PromiseStore : PromiseBase
 {
     std::optional<T> value;
 
-    template<typename U>
+    template<typename U = T>
     void return_value(U&& v) noexcept
     {
         value.emplace(std::forward<U>(v));
