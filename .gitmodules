@@ -1,3 +1,0 @@
-[submodule "third_party/freertos"]
-	path = third_party/freertos
-	url = https://github.com/FreeRTOS/FreeRTOS-Kernel.git

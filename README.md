@@ -1,7 +1,8 @@
 # Garnet
 
 Garnet is the firmware for a digital GaN four-switch buck-boost power module
-built around the **STM32G474**, written in **C++23** and running on **FreeRTOS**.
+built around the **STM32G474**, written in **C++23** and running bare-metal on
+a custom C++20 coroutine runtime (**ecr**).
 
 ## Features
 
@@ -12,6 +13,11 @@ and transition regions.
 - **Soft startup and voltage changes**, including startup into a precharged output, 
 and passthrough mode with soft start.
 - **Hardware protection** using programmable DAC thresholds and HRTIM fault shutdown.
+- **Bare-metal C++20 coroutine runtime (`ecr`)** for background tasks and drivers.
+Each fiber allocates coroutine frames from its own static arena without heap usage,
+scheduled by a priority-based cooperative executor with `std::chrono` timers and
+ISR-safe primitives (`Signal`, `Mutex`, `Queue`). The fast control loop stays
+entirely in hardware ISRs above the executor's `BASEPRI` mask.
 
 ## Development status
 
@@ -22,7 +28,7 @@ The project is in active development at the early prototype stage:
 - [x] Zero current detection and diode emulation.
 - [x] Pulse-skipping mode for light loads (experimental).
 - [x] Initial hardware overvoltage protection, serial commands, and measurement logging.
-- [x] FreeRTOS integration, CMake builds, and MPU task stack guards.
+- [x] Bare-metal C++20 coroutine runtime (`ecr`), CMake builds, and MPU stack guard.
 - [x] fumi (ふみ), a tokenized logging and debug protocol, based on UART transport layer.
 - [ ] Constant-current regulation.
 - [ ] ... and more

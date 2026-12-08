@@ -33,7 +33,7 @@ set(CMAKE_C_FLAGS_RELEASE "-Os -g3")
 set(CMAKE_CXX_FLAGS_DEBUG "-Og -g3")
 set(CMAKE_CXX_FLAGS_RELEASE "-Os -g3")
 
-# Shared by application, generated board code, HAL/LL and FreeRTOS.
+# Shared by application, generated board code, and HAL/LL.
 add_library(garnet_mcu INTERFACE)
 target_compile_options(garnet_mcu INTERFACE
     -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
@@ -49,16 +49,6 @@ target_link_options(garnet_mcu INTERFACE
 # never adding the generated CubeMX project directly
 add_subdirectory(cmake/cubemx)
 
-# FreeRTOS library (using upstream CMake)
-#set(FREERTOS_PORT GCC_ARM_CM4F CACHE STRING "")
-#set(FREERTOS_HEAP "4" CACHE STRING "")
-
-#add_library(freertos_config INTERFACE)
-#target_include_directories(freertos_config SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-#target_link_libraries(freertos_config INTERFACE garnet_mcu)
-
-#add_subdirectory(third_party/freertos)
-
 # Main application target
 add_executable(garnet
     platform/startup.cpp
@@ -67,7 +57,6 @@ add_executable(garnet
     src/base/panic.cpp
     src/base/coro/port_stm32.cpp
     src/base/coro/executor.cpp
-    #src/base/freertos_hook.cpp
 
     src/drivers/ll_helper.cpp
     src/drivers/i2c_bus.cpp
@@ -82,8 +71,7 @@ add_executable(garnet
 
     src/control/ctrloop.cpp
 
-    #src/app_main.cpp
-    src/app_main_ecr.cpp
+    src/main.cpp
 )
 
 target_include_directories(garnet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
