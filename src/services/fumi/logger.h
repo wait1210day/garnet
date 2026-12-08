@@ -68,7 +68,7 @@ public:
         uint8_t priority;
     };
 
-    ErrStatus init(const Config &config);
+    ErrStatus init(const Config& config);
 
     void set_level(proto::LogLevel level);
 
@@ -77,7 +77,7 @@ public:
     // NEVER pass non-static %s strings.
     // A pointer with %p is always safe since the pointer will not be dereferenced.
     template<typename... Args>
-    void log(proto::LogLevel level, LiteralStrId tag, LiteralStrId fmt, Args &&...args)
+    void log(proto::LogLevel level, LiteralStrId tag, LiteralStrId fmt, Args&&...args)
     {
         if (!ready_ || level < level_.load(std::memory_order_relaxed))
             return;
@@ -87,7 +87,7 @@ public:
         int32_t slot_idx = try_get_free_slot_index();
         if (slot_idx < 0)
             return;
-        Message &msg = slots_[slot_idx];
+        Message& msg = slots_[slot_idx];
 
         msg.level = level;
         msg.tag = tag;
@@ -109,7 +109,7 @@ public:
 
     // Note: approx. stats, since the data may be updated when copying
     // the structure.
-    void get_stats_approx(Stats &out) const;
+    void get_stats_approx(Stats& out) const;
 
 private:
     static_assert(std::atomic<uint8_t>::is_always_lock_free &&
@@ -134,7 +134,7 @@ private:
     Message slots_[kNbSlots]{};
 };
 
-Logger &get_default_logger();
+Logger& get_default_logger();
 
 namespace detail
 {

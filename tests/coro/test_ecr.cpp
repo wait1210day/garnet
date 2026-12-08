@@ -112,7 +112,7 @@ TEST_F(EcrTest, NestedTasksAndReturnValues)
     ecr::StaticFiber<1024> fiber("compute", 1);
 
     int result = 0;
-    fiber.spawn(exec, [](int &out) -> ecr::Task<void> {
+    fiber.spawn(exec, [](int& out) -> ecr::Task<void> {
         out = co_await nested_compute(5);
     }, result);
 
@@ -139,7 +139,7 @@ TEST_F(EcrTest, SymmetricTransferNoStackOverflowOrArenaLeak)
     ecr::StaticFiber<512> fiber("sym_transfer", 1);
 
     int acc = 0;
-    fiber.spawn(exec, [](int &out) -> ecr::Task<void> {
+    fiber.spawn(exec, [](int& out) -> ecr::Task<void> {
         for (int i = 0; i < 2000; ++i)
             out = co_await trivial_step(out);
     }, acc);
@@ -161,7 +161,7 @@ TEST_F(EcrTest, CooperativeYieldInterleaving)
 
     std::vector<int> trace;
 
-    fa.spawn(exec, [](std::vector<int> &out) -> ecr::Task<void> {
+    fa.spawn(exec, [](std::vector<int>& out) -> ecr::Task<void> {
         for (int i = 0; i < 3; ++i)
         {
             out.push_back(1);
@@ -169,7 +169,7 @@ TEST_F(EcrTest, CooperativeYieldInterleaving)
         }
     }, trace);
 
-    fb.spawn(exec, [](std::vector<int> &out) -> ecr::Task<void> {
+    fb.spawn(exec, [](std::vector<int>& out) -> ecr::Task<void> {
         for (int i = 0; i < 3; ++i)
         {
             out.push_back(2);
@@ -191,13 +191,13 @@ TEST_F(EcrTest, HigherPriorityFiberRunsFirst)
 
     std::vector<const char *> order;
 
-    low.spawn(exec, [](std::vector<const char *> &out) -> ecr::Task<void> {
+    low.spawn(exec, [](std::vector<const char *>& out) -> ecr::Task<void> {
         out.push_back("low_1");
         co_await ecr::yield();
         out.push_back("low_2");
     }, order);
 
-    high.spawn(exec, [](std::vector<const char *> &out) -> ecr::Task<void> {
+    high.spawn(exec, [](std::vector<const char *>& out) -> ecr::Task<void> {
         out.push_back("high_1");
         co_await ecr::yield();
         out.push_back("high_2");
@@ -221,17 +221,17 @@ TEST_F(EcrTest, DelayChronoOrderingAndCeiling)
     std::vector<int> woke;
 
     // 500us must ceil to 1ms, not truncate to 0ms.
-    f_fast.spawn(exec, [](std::vector<int> &out) -> ecr::Task<void> {
+    f_fast.spawn(exec, [](std::vector<int>& out) -> ecr::Task<void> {
         co_await ecr::delay(500us);
         out.push_back(1);
     }, woke);
 
-    f_mid.spawn(exec, [](std::vector<int> &out) -> ecr::Task<void> {
+    f_mid.spawn(exec, [](std::vector<int>& out) -> ecr::Task<void> {
         co_await ecr::delay(20ms);
         out.push_back(20);
     }, woke);
 
-    f_slow.spawn(exec, [](std::vector<int> &out) -> ecr::Task<void> {
+    f_slow.spawn(exec, [](std::vector<int>& out) -> ecr::Task<void> {
         co_await ecr::delay(1s);
         out.push_back(1000);
     }, woke);
@@ -262,7 +262,7 @@ TEST_F(EcrTest, ZeroAndPastDelayDoesNotSuspend)
     ecr::StaticFiber<512> fiber("immediate", 5);
 
     bool finished = false;
-    fiber.spawn(exec, [](bool &out) -> ecr::Task<void> {
+    fiber.spawn(exec, [](bool& out) -> ecr::Task<void> {
         co_await ecr::delay(0ms);
         co_await ecr::delay_until(ecr::Clock::now());
         out = true;

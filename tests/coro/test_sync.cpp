@@ -50,7 +50,7 @@ TEST_F(EcrSyncTest, SignalLatchAndTryTakeReset)
     bool woke = false;
 
     sig.signal();
-    fiber.spawn(exec, [](ecr::Signal<> &s, bool &done) -> ecr::Task<void> {
+    fiber.spawn(exec, [](ecr::Signal<>& s, bool& done) -> ecr::Task<void> {
         co_await s.wait();
         done = true;
     }, sig, woke);
@@ -70,7 +70,7 @@ TEST_F(EcrSyncTest, SignalWakesSuspendedFiberAndCancelsTimer)
     int resume_count = 0;
     bool got_signal = false;
 
-    fiber.spawn(exec, [](ecr::Signal<> &s, bool &got, int &count) -> ecr::Task<void> {
+    fiber.spawn(exec, [](ecr::Signal<>& s, bool& got, int& count) -> ecr::Task<void> {
         got = co_await s.wait_for(50ms);
         ++count;
     }, sig, got_signal, resume_count);
@@ -102,7 +102,7 @@ TEST_F(EcrSyncTest, SignalWaitForTimeoutUnlinksWaiter)
     ecr::StaticFiber<512> fiber("timeout_waiter", 5);
 
     bool got_signal = true;
-    fiber.spawn(exec, [](ecr::Signal<> &s, bool &got) -> ecr::Task<void> {
+    fiber.spawn(exec, [](ecr::Signal<>& s, bool& got) -> ecr::Task<void> {
         got = co_await s.wait_for(20ms);
     }, sig, got_signal);
 
@@ -135,9 +135,9 @@ TEST_F(EcrSyncTest, SignalWithValueLatestWinsAndMoveOnly)
     std::optional<int> r1;
     std::optional<int> r2 = 99;
 
-    f_val.spawn(exec, [](ecr::Signal<int> &s,
-                         std::optional<int> &out1,
-                         std::optional<int> &out2) -> ecr::Task<void> {
+    f_val.spawn(exec, [](ecr::Signal<int>& s,
+                         std::optional<int>& out1,
+                         std::optional<int>& out2) -> ecr::Task<void> {
         out1 = co_await s.wait_for(50ms);
         out2 = co_await s.wait_for(10ms);
     }, sig, r1, r2);
@@ -160,7 +160,7 @@ TEST_F(EcrSyncTest, SignalWithValueLatestWinsAndMoveOnly)
     ecr::StaticFiber<512> f_move("move_waiter", 5);
     int extracted = 0;
 
-    f_move.spawn(exec, [](ecr::Signal<std::unique_ptr<int>> &s, int &out) -> ecr::Task<void> {
+    f_move.spawn(exec, [](ecr::Signal<std::unique_ptr<int>>& s, int& out) -> ecr::Task<void> {
         auto ptr = co_await s.wait();
         out = *ptr;
     }, move_sig, extracted);
@@ -180,10 +180,10 @@ TEST_F(EcrSyncTest, SignalSecondConcurrentWaiterPanics)
         ecr::StaticFiber<512> f1("w1", 5);
         ecr::StaticFiber<512> f2("w2", 5);
 
-        f1.spawn(exec, [](ecr::Signal<> &s) -> ecr::Task<void> {
+        f1.spawn(exec, [](ecr::Signal<>& s) -> ecr::Task<void> {
             co_await s.wait();
         }, sig);
-        f2.spawn(exec, [](ecr::Signal<> &s) -> ecr::Task<void> {
+        f2.spawn(exec, [](ecr::Signal<>& s) -> ecr::Task<void> {
             co_await s.wait();
         }, sig);
         exec.poll();
@@ -225,21 +225,21 @@ TEST_F(EcrSyncTest, MutexHeldAcrossAwaitAndFifoHandoff)
 
     std::vector<int> trace;
 
-    f1.spawn(exec, [](ecr::Mutex &m, std::vector<int> &out) -> ecr::Task<void> {
+    f1.spawn(exec, [](ecr::Mutex& m, std::vector<int>& out) -> ecr::Task<void> {
         auto guard = co_await m.lock();
         out.push_back(10);
         co_await ecr::delay(10ms);
         out.push_back(11);
     }, mtx, trace);
 
-    f2.spawn(exec, [](ecr::Mutex &m, std::vector<int> &out) -> ecr::Task<void> {
+    f2.spawn(exec, [](ecr::Mutex& m, std::vector<int>& out) -> ecr::Task<void> {
         auto guard = co_await m.lock();
         out.push_back(20);
         co_await ecr::delay(5ms);
         out.push_back(21);
     }, mtx, trace);
 
-    f3.spawn(exec, [](ecr::Mutex &m, std::vector<int> &out) -> ecr::Task<void> {
+    f3.spawn(exec, [](ecr::Mutex& m, std::vector<int>& out) -> ecr::Task<void> {
         auto guard = co_await m.lock();
         out.push_back(30);
     }, mtx, trace);
@@ -272,17 +272,17 @@ TEST_F(EcrSyncTest, MutexTryLockForTimeoutAndRecovery)
     bool impatient_acquired = true;
     bool patient_acquired = false;
 
-    holder.spawn(exec, [](ecr::Mutex &m) -> ecr::Task<void> {
+    holder.spawn(exec, [](ecr::Mutex& m) -> ecr::Task<void> {
         auto guard = co_await m.lock();
         co_await ecr::delay(30ms);
     }, mtx);
 
-    impatient.spawn(exec, [](ecr::Mutex &m, bool &acq) -> ecr::Task<void> {
+    impatient.spawn(exec, [](ecr::Mutex& m, bool& acq) -> ecr::Task<void> {
         auto guard = co_await m.try_lock_for(10ms);
         acq = guard.has_value();
     }, mtx, impatient_acquired);
 
-    patient.spawn(exec, [](ecr::Mutex &m, bool &acq) -> ecr::Task<void> {
+    patient.spawn(exec, [](ecr::Mutex& m, bool& acq) -> ecr::Task<void> {
         auto guard = co_await m.try_lock_for(50ms);
         acq = guard.has_value();
     }, mtx, patient_acquired);

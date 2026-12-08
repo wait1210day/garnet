@@ -8,7 +8,7 @@
 namespace ecr
 {
 
-void Executor::enqueue_ready_locked(ExecNode &node) noexcept
+void Executor::enqueue_ready_locked(ExecNode& node) noexcept
 {
     ECR_CHECK(node.priority < kMaxPriorities);
     ECR_CHECK(node.callback != nullptr);
@@ -18,7 +18,7 @@ void Executor::enqueue_ready_locked(ExecNode &node) noexcept
     ready_mask_ |= (uint32_t{1} << node.priority);
 }
 
-bool Executor::post(ExecNode &node) noexcept
+bool Executor::post(ExecNode& node) noexcept
 {
     {
         port::CriticalSection cs;
@@ -36,7 +36,7 @@ bool Executor::post(ExecNode &node) noexcept
     return true;
 }
 
-void Executor::schedule_timer(ExecNode &node, Instant deadline) noexcept
+void Executor::schedule_timer(ExecNode& node, Instant deadline) noexcept
 {
     port::CriticalSection cs;
 
@@ -46,12 +46,12 @@ void Executor::schedule_timer(ExecNode &node, Instant deadline) noexcept
 
     node.deadline = deadline;
     node.state = ExecNode::State::kWaitingTimer;
-    timer_queue_.insert_sorted(node, [](const ExecNode &a, const ExecNode &b) noexcept {
+    timer_queue_.insert_sorted(node, [](const ExecNode& a, const ExecNode& b) noexcept {
         return a.deadline < b.deadline;
     });
 }
 
-bool Executor::cancel(ExecNode &node) noexcept
+bool Executor::cancel(ExecNode& node) noexcept
 {
     port::CriticalSection cs;
 

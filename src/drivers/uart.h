@@ -45,13 +45,13 @@ public:
 
         ~Scoped() = default;
 
-        Scoped(Scoped &&other) noexcept
+        Scoped(Scoped&& other) noexcept
             : tx_(std::exchange(other.tx_, nullptr))
             , guard_(std::move(other.guard_))
         {
         }
 
-        Scoped &operator=(Scoped &&other) noexcept
+        Scoped& operator=(Scoped&& other) noexcept
         {
             if (&other != this)
             {
@@ -152,13 +152,13 @@ public:
 
         ~Scoped() = default;
 
-        Scoped(Scoped &&other) noexcept
+        Scoped(Scoped&& other) noexcept
             : rx_(std::exchange(other.rx_, nullptr))
             , guard_(std::move(other.guard_))
         {
         }
 
-        Scoped &operator=(Scoped &&other) noexcept
+        Scoped& operator=(Scoped&& other) noexcept
         {
             if (this != &other)
             {
@@ -252,9 +252,9 @@ public:
     // Board code enables the USART and configures RX DMA as circular,
     // byte-wide, memory-incrementing DMA with a dedicated IRQ channel.
     // Bind one Port to each USART before concurrent use.
-    ErrStatus init(const Config &config);
-    Transmitter &tx() { return tx_; }
-    Receiver &rx() { return rx_; }
+    ErrStatus init(const Config& config);
+    Transmitter& tx() { return tx_; }
+    Receiver& rx() { return rx_; }
 
     void on_usart_irq();
     void on_tx_dma_irq();

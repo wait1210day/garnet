@@ -34,12 +34,12 @@ public:
     public:
         GARNET_NON_COPYABLE(LockGuard)
 
-        LockGuard(LockGuard &&other) noexcept
+        LockGuard(LockGuard&& other) noexcept
             : mutex_(std::exchange(other.mutex_, nullptr))
         {
         }
 
-        LockGuard &operator=(LockGuard &&other) noexcept
+        LockGuard& operator=(LockGuard&& other) noexcept
         {
             if (this != &other)
             {
@@ -67,7 +67,7 @@ public:
 
     private:
         friend class Mutex;
-        explicit LockGuard(Mutex &m) noexcept : mutex_(&m) {}
+        explicit LockGuard(Mutex& m) noexcept : mutex_(&m) {}
 
         Mutex *mutex_{nullptr};
     };
@@ -153,7 +153,7 @@ public:
         GARNET_NON_COPYABLE(LockAwaiter)
         GARNET_NON_MOVABLE(LockAwaiter)
 
-        LockAwaiter(Mutex &mutex, bool has_deadline, Instant deadline) noexcept
+        LockAwaiter(Mutex& mutex, bool has_deadline, Instant deadline) noexcept
             : mutex_(mutex)
             , has_deadline_(has_deadline)
             , deadline_(deadline)
@@ -246,7 +246,7 @@ public:
         }
 
     private:
-        Mutex &mutex_;
+        Mutex& mutex_;
         bool has_deadline_;
         Instant deadline_;
         bool guard_taken_{false};

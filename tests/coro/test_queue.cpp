@@ -38,16 +38,16 @@ struct TrackedMoveOnly
         ++(*live_count);
     }
 
-    TrackedMoveOnly(const TrackedMoveOnly &) = delete;
-    TrackedMoveOnly &operator=(const TrackedMoveOnly &) = delete;
+    TrackedMoveOnly(const TrackedMoveOnly&) = delete;
+    TrackedMoveOnly& operator=(const TrackedMoveOnly&) = delete;
 
-    TrackedMoveOnly(TrackedMoveOnly &&other) noexcept
+    TrackedMoveOnly(TrackedMoveOnly&& other) noexcept
         : value(other.value)
         , live_count(std::exchange(other.live_count, nullptr))
     {
     }
 
-    TrackedMoveOnly &operator=(TrackedMoveOnly &&other) noexcept
+    TrackedMoveOnly& operator=(TrackedMoveOnly&& other) noexcept
     {
         if (this != &other)
         {
@@ -108,7 +108,7 @@ TEST_F(EcrQueueTest, DirectHandoffFromIsrTrySendToSuspendedReceiver)
     ecr::StaticFiber<512> consumer("consumer", 5);
 
     std::vector<int> got;
-    consumer.spawn(exec, [](ecr::Queue<int, 2> &queue, std::vector<int> &out) -> ecr::Task<void> {
+    consumer.spawn(exec, [](ecr::Queue<int, 2>& queue, std::vector<int>& out) -> ecr::Task<void> {
         out.push_back(co_await queue.recv());
         out.push_back(co_await queue.recv());
     }, q, got);
@@ -139,12 +139,12 @@ TEST_F(EcrQueueTest, BackpressureWakesSendersInFifoOrder)
     ecr::StaticFiber<512> p2("p2", 5);
     std::vector<int> sent_order;
 
-    p1.spawn(exec, [](ecr::Queue<int, 1> &queue, std::vector<int> &out) -> ecr::Task<void> {
+    p1.spawn(exec, [](ecr::Queue<int, 1>& queue, std::vector<int>& out) -> ecr::Task<void> {
         co_await queue.send(1);
         out.push_back(1);
     }, q, sent_order);
 
-    p2.spawn(exec, [](ecr::Queue<int, 1> &queue, std::vector<int> &out) -> ecr::Task<void> {
+    p2.spawn(exec, [](ecr::Queue<int, 1>& queue, std::vector<int>& out) -> ecr::Task<void> {
         co_await queue.send(2);
         out.push_back(2);
     }, q, sent_order);
@@ -176,9 +176,9 @@ TEST_F(EcrQueueTest, SendForAndRecvForTimeouts)
     std::optional<int> r_timeout = 99;
     std::optional<int> r_ok;
 
-    f_recv.spawn(exec, [](ecr::Queue<int, 1> &queue,
-                          std::optional<int> &out_to,
-                          std::optional<int> &out_ok) -> ecr::Task<void> {
+    f_recv.spawn(exec, [](ecr::Queue<int, 1>& queue,
+                          std::optional<int>& out_to,
+                          std::optional<int>& out_ok) -> ecr::Task<void> {
         out_to = co_await queue.recv_for(10ms);
         out_ok = co_await queue.recv_for(50ms);
     }, q, r_timeout, r_ok);
@@ -202,7 +202,7 @@ TEST_F(EcrQueueTest, SendForAndRecvForTimeouts)
     bool s_timeout = true;
     bool s_ok = false;
 
-    f_send.spawn(exec, [](ecr::Queue<int, 1> &queue, bool &out_to, bool &out_ok) -> ecr::Task<void> {
+    f_send.spawn(exec, [](ecr::Queue<int, 1>& queue, bool& out_to, bool& out_ok) -> ecr::Task<void> {
         out_to = co_await queue.send_for(2, 10ms);
         out_ok = co_await queue.send_for(3, 50ms);
     }, q, s_timeout, s_ok);
@@ -233,22 +233,22 @@ TEST_F(EcrQueueTest, MpmcMultiProducerMultiConsumer)
 
     std::vector<int> received;
 
-    p1.spawn(exec, [](ecr::Queue<int, 2> &queue) -> ecr::Task<void> {
+    p1.spawn(exec, [](ecr::Queue<int, 2>& queue) -> ecr::Task<void> {
         for (int i = 0; i < 10; ++i)
             co_await queue.send(i);
     }, q);
 
-    p2.spawn(exec, [](ecr::Queue<int, 2> &queue) -> ecr::Task<void> {
+    p2.spawn(exec, [](ecr::Queue<int, 2>& queue) -> ecr::Task<void> {
         for (int i = 10; i < 20; ++i)
             co_await queue.send(i);
     }, q);
 
-    c1.spawn(exec, [](ecr::Queue<int, 2> &queue, std::vector<int> &out) -> ecr::Task<void> {
+    c1.spawn(exec, [](ecr::Queue<int, 2>& queue, std::vector<int>& out) -> ecr::Task<void> {
         for (int i = 0; i < 10; ++i)
             out.push_back(co_await queue.recv());
     }, q, received);
 
-    c2.spawn(exec, [](ecr::Queue<int, 2> &queue, std::vector<int> &out) -> ecr::Task<void> {
+    c2.spawn(exec, [](ecr::Queue<int, 2>& queue, std::vector<int>& out) -> ecr::Task<void> {
         for (int i = 0; i < 10; ++i)
             out.push_back(co_await queue.recv());
     }, q, received);

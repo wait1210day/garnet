@@ -46,8 +46,8 @@ public:
     // Non-blocking send. Safe from task or ISR context.
     // Returns false if the queue is full.
     template<typename U = T>
-        requires(std::constructible_from<T, U &&>)
-    bool try_send(U &&item) noexcept
+        requires(std::constructible_from<T, U&&>)
+    bool try_send(U&& item) noexcept
     {
         port::CriticalSection cs;
 
@@ -188,7 +188,7 @@ private:
     }
 
     template<typename U>
-    void push_ring_locked(U &&item) noexcept
+    void push_ring_locked(U&& item) noexcept
     {
         ECR_CHECK(count_ < Capacity);
         std::construct_at(slot_ptr(tail_), std::forward<U>(item));
@@ -234,7 +234,7 @@ public:
         GARNET_NON_MOVABLE(SendAwaiter)
 
         template<typename U>
-        SendAwaiter(Queue &queue, U &&item, Instant deadline) noexcept
+        SendAwaiter(Queue& queue, U&& item, Instant deadline) noexcept
             : queue_(queue)
             , deadline_(deadline)
         {
@@ -325,7 +325,7 @@ public:
         }
 
     private:
-        Queue &queue_;
+        Queue& queue_;
         Instant deadline_;
         SendExecNode node_{};
     };
@@ -338,7 +338,7 @@ public:
         GARNET_NON_COPYABLE(RecvAwaiter)
         GARNET_NON_MOVABLE(RecvAwaiter)
 
-        RecvAwaiter(Queue &queue, Instant deadline) noexcept
+        RecvAwaiter(Queue& queue, Instant deadline) noexcept
             : queue_(queue)
             , deadline_(deadline)
         {
@@ -435,30 +435,30 @@ public:
         }
 
     private:
-        Queue &queue_;
+        Queue& queue_;
         Instant deadline_;
         bool consumed_{false};
         RecvExecNode node_{};
     };
 
     template<typename U = T>
-        requires(std::constructible_from<T, U &&>)
-    [[nodiscard]] SendAwaiter<false> send(U &&item) noexcept
+        requires(std::constructible_from<T, U&&>)
+    [[nodiscard]] SendAwaiter<false> send(U&& item) noexcept
     {
         return SendAwaiter<false>{*this, std::forward<U>(item), Instant::max()};
     }
 
     template<typename U = T>
-        requires(std::constructible_from<T, U &&>)
-    [[nodiscard]] SendAwaiter<true> send_until(U &&item, Instant deadline) noexcept
+        requires(std::constructible_from<T, U&&>)
+    [[nodiscard]] SendAwaiter<true> send_until(U&& item, Instant deadline) noexcept
     {
         return SendAwaiter<true>{*this, std::forward<U>(item), deadline};
     }
 
     template<typename U = T, typename Rep, typename Period>
-        requires(std::constructible_from<T, U &&>)
+        requires(std::constructible_from<T, U&&>)
     [[nodiscard]] SendAwaiter<true> send_for(
-        U &&item, std::chrono::duration<Rep, Period> timeout) noexcept
+        U&& item, std::chrono::duration<Rep, Period> timeout) noexcept
     {
         if (timeout <= std::chrono::duration<Rep, Period>::zero())
             return SendAwaiter<true>{*this, std::forward<U>(item), Clock::now()};

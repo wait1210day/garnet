@@ -18,7 +18,7 @@ namespace
     using RespFlag = proto::ResponseFlag;
 } // namespace
 
-ErrStatus CmdPipe::init(const Config &config)
+ErrStatus CmdPipe::init(const Config& config)
 {
     if (!config.executor || !config.shared || !config.uart_rx)
         return ErrStatus::kInvalidArg;
@@ -108,7 +108,7 @@ ecr::Task<void> CmdPipe::handle_frame(std::span<uint8_t> frame)
     }
 
 
-ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo &info)
+ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
@@ -119,7 +119,7 @@ ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo &info)
     co_await send_resp(
         info.transaction_id, 0,
         Flags{proto::ResponseFlag::kDone},
-        [build_hash](proto::PacketWriter &w) {
+        [build_hash](proto::PacketWriter& w) {
             w.write_istr("Garnet");
             w.write_istr("GaN buck-boost DC/DC converter");
             return w.write_ibytes(build_hash);
@@ -127,7 +127,7 @@ ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo &info)
     );
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo &info)
+ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 1)
 
@@ -146,10 +146,10 @@ ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo &info)
     get_default_logger().set_level(static_cast<proto::LogLevel>(level));
 
     co_await send_resp(info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
-        [](proto::PacketWriter &) { return true; });
+        [](proto::PacketWriter&) { return true; });
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo &info)
+ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
@@ -159,7 +159,7 @@ ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo &info)
 
     co_await send_resp(
         info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
-        [stats](proto::PacketWriter &w) {
+        [stats](proto::PacketWriter& w) {
             w.write_numeric<uint32_t>(stats.sent);
             w.write_numeric<uint32_t>(stats.uart_tx_error);
             w.write_numeric<uint32_t>(stats.encode_error);
@@ -171,14 +171,14 @@ ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo &info)
     );
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_ping(const CmdParseInfo &info)
+ecr::Task<void> CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
 {
     RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
     READER_ZERO_REMAIN_CHECK(info)
 
     co_await send_resp(
         info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
-        [](proto::PacketWriter &w) {
+        [](proto::PacketWriter& w) {
             return w.write_istr("PONG!");
         }
     );

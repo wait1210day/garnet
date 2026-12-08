@@ -36,7 +36,7 @@ public:
         uart::Transmitter *uart_tx;
     };
 
-    void init(const Config &config);
+    void init(const Config& config);
 
     // Cooperative single-threaded execution guarantees no other fiber can preempt
     // this synchronous hardware CRC computation (must not be called from ISR).

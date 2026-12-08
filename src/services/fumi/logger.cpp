@@ -30,7 +30,7 @@ LiteralStrId strerr(ErrStatus err)
     }
 }
 
-Logger &get_default_logger()
+Logger& get_default_logger()
 {
     return g_default_logger;
 }
@@ -80,7 +80,7 @@ ecr::Task<void> Logger::task_routine(Logger *self)
         });
 
         auto result = co_await self->shared_->encode_send_frame(
-            proto::Channel::kLog, 10ms, [slot, &send_free_slot](proto::PacketWriter &w) {
+            proto::Channel::kLog, 10ms, [slot, &send_free_slot](proto::PacketWriter& w) {
                 w.write_enum(slot->level);
                 w.write_numeric<uint64_t>(slot->timestamp);
                 w.write_sstr(slot->tag);
@@ -106,7 +106,7 @@ ecr::Task<void> Logger::task_routine(Logger *self)
     }
 }
 
-ErrStatus Logger::init(const Config &config)
+ErrStatus Logger::init(const Config& config)
 {
     if (!config.executor || !config.shared)
         return ErrStatus::kInvalidArg;
@@ -130,7 +130,7 @@ void Logger::set_level(proto::LogLevel level)
     level_.store(level, std::memory_order_relaxed);
 }
 
-void Logger::get_stats_approx(Stats &out) const
+void Logger::get_stats_approx(Stats& out) const
 {
     memcpy(&out, &stats_, sizeof(stats_));
 }

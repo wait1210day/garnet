@@ -26,7 +26,7 @@ struct SignalStorage
     std::optional<T> value{};
 
     template<typename U>
-    void store(U &&v) noexcept
+    void store(U&& v) noexcept
     {
         value.emplace(std::forward<U>(v));
     }
@@ -88,8 +88,8 @@ public:
     // Wake the waiting fiber with `value`, or latch/overwrite `value` if none is waiting.
     // Safe to call from task or ISR context. Returns true if a waiter was woken.
     template<typename U = T>
-        requires(!std::is_void_v<T> && std::constructible_from<T, U &&>)
-    bool signal(U &&value) noexcept
+        requires(!std::is_void_v<T> && std::constructible_from<T, U&&>)
+    bool signal(U&& value) noexcept
     {
         port::CriticalSection cs;
 
@@ -200,7 +200,7 @@ public:
         GARNET_NON_COPYABLE(WaitAwaiter)
         GARNET_NON_MOVABLE(WaitAwaiter)
 
-        WaitAwaiter(Signal &sig, Instant deadline) noexcept
+        WaitAwaiter(Signal& sig, Instant deadline) noexcept
             : sig_(sig)
             , deadline_(deadline)
         {
@@ -316,7 +316,7 @@ public:
         }
 
     private:
-        Signal &sig_;
+        Signal& sig_;
         Instant deadline_;
         bool consumed_{false};
         WaiterExecNode node_{};

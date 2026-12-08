@@ -19,7 +19,7 @@ namespace fumi
 
 struct CmdParseInfo
 {
-    proto::PacketReader &reader;
+    proto::PacketReader& reader;
     uint16_t transaction_id;
     uint8_t nb_operands;
 };
@@ -45,7 +45,7 @@ public:
         return shared_->encode_send_frame(
             proto::Channel::kResponse, kTimeout,
             [transaction_id, resp_seq, flags,
-             fill_payload = std::move(fill_payload)](proto::PacketWriter &w) mutable {
+             fill_payload = std::move(fill_payload)](proto::PacketWriter& w) mutable {
                 w.write_numeric(transaction_id);
                 w.write_numeric(resp_seq);
                 w.write_numeric(flags.raw_value());
@@ -60,24 +60,24 @@ public:
         flags.set(proto::ResponseFlag::kDone);
         flags.set(proto::ResponseFlag::kErr);
         return send_resp(
-            transaction_id, seq, flags, [err](proto::PacketWriter &w) {
+            transaction_id, seq, flags, [err](proto::PacketWriter& w) {
                 w.write_enum(err);
                 return true;
             }
         );
     }
 
-    ErrStatus init(const Config &config);
+    ErrStatus init(const Config& config);
 
 private:
     ecr::Task<void> handle_frame(std::span<uint8_t> frame);
     static ecr::Task<void> task_routine(CmdPipe *self);
 
     // Protocol defined command handlers
-    ecr::Task<void> handle_cmd_host_hello(const CmdParseInfo &info);
-    ecr::Task<void> handle_cmd_set_level(const CmdParseInfo &info);
-    ecr::Task<void> handle_cmd_get_stats(const CmdParseInfo &info);
-    ecr::Task<void> handle_cmd_ping(const CmdParseInfo &info);
+    ecr::Task<void> handle_cmd_host_hello(const CmdParseInfo& info);
+    ecr::Task<void> handle_cmd_set_level(const CmdParseInfo& info);
+    ecr::Task<void> handle_cmd_get_stats(const CmdParseInfo& info);
+    ecr::Task<void> handle_cmd_ping(const CmdParseInfo& info);
 
     SharedResources *shared_{nullptr};
     uart::Receiver *uart_rx_{nullptr};

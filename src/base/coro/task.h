@@ -72,7 +72,7 @@ struct PromiseStore : PromiseBase
     std::optional<T> value;
 
     template<typename U>
-    void return_value(U &&v) noexcept
+    void return_value(U&& v) noexcept
     {
         value.emplace(std::forward<U>(v));
     }
@@ -114,12 +114,12 @@ public:
     constexpr Task() noexcept = default;
     explicit Task(Handle handle) noexcept : handle_(handle) {}
 
-    Task(Task &&other) noexcept
+    Task(Task&& other) noexcept
         : handle_(std::exchange(other.handle_, nullptr))
     {
     }
 
-    Task &operator=(Task &&other) noexcept
+    Task& operator=(Task&& other) noexcept
     {
         if (this != &other)
         {

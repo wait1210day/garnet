@@ -25,7 +25,7 @@ public:
     GARNET_NON_COPYABLE(Fiber)
     GARNET_NON_MOVABLE(Fiber)
 
-    Fiber(FiberArena &arena, const char *name, uint8_t priority = 0) noexcept
+    Fiber(FiberArena& arena, const char *name, uint8_t priority = 0) noexcept
         : arena_(arena)
     {
         ctx_.arena = &arena_;
@@ -45,7 +45,7 @@ public:
     // because C++20 coroutines store `this` by pointer and the temporary closure is
     // destroyed when spawn() returns. Pass state as explicit `args...` instead.
     template<typename Fn, typename... Args>
-    void spawn(Executor &executor, Fn &&fn, Args &&...args) noexcept
+    void spawn(Executor& executor, Fn&& fn, Args&&...args) noexcept
     {
         static_assert(
             std::is_lvalue_reference_v<Fn> ||
@@ -78,7 +78,7 @@ public:
     [[nodiscard]] bool done() const noexcept { return root_task_.done(); }
     [[nodiscard]] const char *name() const noexcept { return ctx_.name; }
     [[nodiscard]] uint8_t priority() const noexcept { return ctx_.priority; }
-    [[nodiscard]] const FiberArena &arena() const noexcept { return arena_; }
+    [[nodiscard]] const FiberArena& arena() const noexcept { return arena_; }
 
 private:
     struct StartNode : ExecNode
@@ -94,7 +94,7 @@ private:
             self->root_task_.handle().resume();
     }
 
-    FiberArena &arena_;
+    FiberArena& arena_;
     FiberContext ctx_{};
     Task<void> root_task_{};
     StartNode start_node_{};
@@ -115,7 +115,7 @@ public:
     }
 
     template<typename Fn, typename... Args>
-    void spawn(Executor &executor, Fn &&fn, Args &&...args) noexcept
+    void spawn(Executor& executor, Fn&& fn, Args&&...args) noexcept
     {
         fiber_.spawn(executor, std::forward<Fn>(fn), std::forward<Args>(args)...);
     }
@@ -123,8 +123,8 @@ public:
     [[nodiscard]] bool done() const noexcept { return fiber_.done(); }
     [[nodiscard]] const char *name() const noexcept { return fiber_.name(); }
     [[nodiscard]] uint8_t priority() const noexcept { return fiber_.priority(); }
-    [[nodiscard]] const FiberArena &arena() const noexcept { return arena_; }
-    [[nodiscard]] Fiber &fiber() noexcept { return fiber_; }
+    [[nodiscard]] const FiberArena& arena() const noexcept { return arena_; }
+    [[nodiscard]] Fiber& fiber() noexcept { return fiber_; }
 
 private:
     StaticFiberArena<ArenaBytes> arena_;

@@ -44,7 +44,7 @@ public:
         return static_cast<T*>(head_);
     }
 
-    void push_back(T &node) noexcept
+    void push_back(T& node) noexcept
     {
         IntrusiveNode *n = &node;
         ECR_CHECK(!n->is_linked());
@@ -60,7 +60,7 @@ public:
 
     // Insert `node` before the first element where `before_pred(node, existing)` is true.
     template<typename Pred>
-    void insert_sorted(T &node, Pred &&before_pred) noexcept
+    void insert_sorted(T& node, Pred&& before_pred) noexcept
     {
         IntrusiveNode *n = &node;
         ECR_CHECK(!n->is_linked());
@@ -101,7 +101,7 @@ public:
         return static_cast<T *>(n);
     }
 
-    void remove(T &node) noexcept
+    void remove(T& node) noexcept
     {
         IntrusiveNode *n = &node;
         if (n->prev)

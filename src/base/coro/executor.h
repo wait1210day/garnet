@@ -69,14 +69,14 @@ public:
     // Enqueue `node` into the ready queue. Safe to call from task or ISR context.
     // If `node` was waiting on a timer, it is atomically removed from the timer queue.
     // Returns false if `node` was already ready (prevents double-enqueue).
-    bool post(ExecNode &node) noexcept;
+    bool post(ExecNode& node) noexcept;
 
     // Schedule `node` to be moved to the ready queue at `deadline`.
-    void schedule_timer(ExecNode &node, Instant deadline) noexcept;
+    void schedule_timer(ExecNode& node, Instant deadline) noexcept;
 
     // Cancel `node` whether it is currently in the timer queue or ready queue.
     // Returns true if it was pending and cancelled, false if already idle.
-    bool cancel(ExecNode &node) noexcept;
+    bool cancel(ExecNode& node) noexcept;
 
     // Promote expired timers and run at most one highest-priority ready node.
     // Returns true if a node was executed.
@@ -96,7 +96,7 @@ public:
 
 private:
     void promote_expired_timers_locked(Instant now) noexcept;
-    void enqueue_ready_locked(ExecNode &node) noexcept;
+    void enqueue_ready_locked(ExecNode& node) noexcept;
 
     std::array<IntrusiveList<ExecNode>, kMaxPriorities> ready_queues_{};
     uint32_t ready_mask_{0};

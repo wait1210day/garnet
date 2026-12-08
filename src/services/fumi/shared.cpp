@@ -6,7 +6,7 @@
 namespace fumi
 {
 
-void SharedResources::init(const Config &config)
+void SharedResources::init(const Config& config)
 {
     crc_.init(config.ll_crc);
     uart_tx_ = config.uart_tx;

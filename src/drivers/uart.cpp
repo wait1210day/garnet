@@ -462,7 +462,7 @@ void Receiver::on_rx_dma_irq()
     }
 }
 
-ErrStatus Port::init(const Config &config)
+ErrStatus Port::init(const Config& config)
 {
     if (!config.uart || !config.rx_dma.instance)
         return ErrStatus::kInvalidArg;
