@@ -43,13 +43,36 @@ consteval HashDictRecord<N> hash_make_record(uint32_t hash, const char (&text)[N
 
 using LiteralStrId = proto::LiteralStrId;
 
-#define FUMI_LITERAL_STR(s)                                             \
-    ([] {                                                               \
-        constexpr uint32_t hash = fumi::string_literal_hash(s);         \
-        [[gnu::used, gnu::section(".fumi.dict"), gnu::aligned(1)]]      \
-        static constexpr auto record = fumi::hash_make_record(hash, s); \
-        return fumi::LiteralStrId{hash};                                \
-    }())
+template<std::size_t N>
+struct FixedString
+{
+    char value[N];
+
+    consteval FixedString(const char (&str)[N])
+    {
+        for (std::size_t i = 0; i < N; ++i)
+            value[i] = str[i];
+    }
+};
+
+template<FixedString S>
+struct LiteralRecord
+{
+    static constexpr uint32_t kHash = string_literal_hash(S.value);
+
+    [[gnu::used, gnu::retain, gnu::section(".fumi.dict"), gnu::aligned(1)]]
+    static constexpr auto kRecord = hash_make_record(kHash, S.value);
+
+    // Taking &kRecord ODR-uses the static member so Clang emits it into
+    // .fumi.dict even when FUMI_LITERAL_STR is evaluated in a constexpr context.
+    static consteval LiteralStrId id()
+    {
+        (void)&kRecord;
+        return LiteralStrId{kHash};
+    }
+};
+
+#define FUMI_LITERAL_STR(s) (::fumi::LiteralRecord<::fumi::FixedString(s)>::id())
 
 } // namespace fumi
 

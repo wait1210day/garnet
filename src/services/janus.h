@@ -21,7 +21,7 @@ class Janus
 public:
     constexpr static float kDefaultVout = 5.0f;
     constexpr static float kDefaultIout = 2.0f;
-    constexpr static uint32_t kPowerSeqFiberArenaBytes = 1024 * 3;
+    constexpr static uint32_t kPowerSeqFiberArenaBytes = 1024 * 2;
     constexpr static uint32_t kMeasuresFiberArenaBytes = 256;
 
     struct Config

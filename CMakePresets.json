@@ -10,7 +10,7 @@
             "name": "default",
             "hidden": true,
             "generator": "Ninja",
-            "toolchainFile": "${sourceDir}/cmake/arm-none-eabi-gcc.cmake"
+            "toolchainFile": "${sourceDir}/cmake/arm-none-eabi-clang.cmake"
         },
         {
             "name": "Debug",

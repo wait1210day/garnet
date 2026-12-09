@@ -92,7 +92,11 @@ target_include_directories(cubemx_headers INTERFACE ${cubemx_include_dirs})
 target_compile_definitions(cubemx_headers INTERFACE ${cubemx_definitions})
 target_link_libraries(cubemx_headers INTERFACE garnet_mcu)
 
-add_library(cubemx_board OBJECT ${cubemx_board_sources})
+# Exclude CubeMX's newlib syscall/sbrk glue when building with LLVM libc.
+set(cubemx_board_build_sources ${cubemx_board_sources})
+list(FILTER cubemx_board_build_sources EXCLUDE REGEX "/Src/(syscalls|sysmem)\\.c$")
+
+add_library(cubemx_board OBJECT ${cubemx_board_build_sources})
 add_library(cubemx_drivers OBJECT ${cubemx_driver_sources})
 foreach(component IN ITEMS cubemx_board cubemx_drivers)
     target_link_libraries(${component} PUBLIC cubemx_headers)

@@ -16,9 +16,10 @@ extern uint32_t _sbss[], _ebss[];
 extern void SystemInit();
 // NOLINTNEXTLINE
 extern void __libc_init_array();
-extern int main();
 
 }
+
+extern int main();
 
 using IrqHandlerPfn = void(*)();
 
@@ -26,6 +27,14 @@ extern "C" void Default_Handler()
 {
     while (true)
         __asm volatile("nop");
+}
+
+// LLVM libc bare-metal exit hook.
+extern "C" [[noreturn]] void __llvm_libc_exit(int)
+{
+    __asm volatile("cpsid i" ::: "memory");
+    while (true)
+        __asm volatile("wfi");
 }
 
 #define WEAK_DEFAULT_HANDLER(name) \

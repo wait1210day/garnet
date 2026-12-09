@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.22)
 # A plain `cmake -S . -B ...` also selects the project's cross toolchain.
 # An explicit toolchain (including one supplied by a preset) takes precedence.
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm-none-eabi-gcc.cmake"
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm-none-eabi-clang.cmake"
         CACHE FILEPATH "Cross-compilation toolchain")
 endif()
 
@@ -36,13 +36,14 @@ set(CMAKE_CXX_FLAGS_RELEASE "-Os -g3")
 # Shared by application, generated board code, and HAL/LL.
 add_library(garnet_mcu INTERFACE)
 target_compile_options(garnet_mcu INTERFACE
-    -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
-    "$<$<COMPILE_LANGUAGE:C,CXX>:-Wall;-fdata-sections;-ffunction-sections;-fstack-usage>"
+    -mthumb -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-Wall;-fdata-sections;-ffunction-sections>"
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions;-fno-threadsafe-statics>"
     "$<$<COMPILE_LANGUAGE:ASM>:-x;assembler-with-cpp>"
 )
 target_link_options(garnet_mcu INTERFACE
-    -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
+    -mthumb -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
+    -fno-rtti -fno-exceptions
 )
 
 # our custom adapter for cubemx,
@@ -85,11 +86,16 @@ foreach(target IN ITEMS garnet cubemx_board)
     target_compile_options(${target} PRIVATE -flto -fno-strict-aliasing)
 endforeach()
 
+# Keep startup loops free of libc memcpy/memset lowering before .data/.bss init.
+set_source_files_properties(platform/startup.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-builtin"
+)
+
 set(garnet_linker_script "${CMAKE_CURRENT_SOURCE_DIR}/platform/STM32G474XX_FLASH.ld")
 target_link_options(garnet PRIVATE
     -flto -fno-strict-aliasing
+    -nostartfiles
     "-T${garnet_linker_script}"
-    --specs=nano.specs
     "LINKER:-Map=$<TARGET_FILE_DIR:garnet>/garnet.map"
     LINKER:--gc-sections
     LINKER:--print-memory-usage
@@ -98,9 +104,6 @@ target_link_options(garnet PRIVATE
 set_property(TARGET garnet APPEND PROPERTY LINK_DEPENDS "${garnet_linker_script}")
 set_property(TARGET garnet APPEND PROPERTY ADDITIONAL_CLEAN_FILES
     "$<TARGET_FILE_DIR:garnet>/garnet.map")
-
-# Keep the CubeMX compatibility workaround for toolchains that infer libob.
-list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 
 add_custom_command(
     TARGET garnet POST_BUILD

@@ -4,6 +4,7 @@
 #ifndef GARNET_PROTOCOL_H
 #define GARNET_PROTOCOL_H
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
