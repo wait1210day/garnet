@@ -41,6 +41,133 @@ void flush_tx(I2C_TypeDef *i2c)
 
 } // namespace
 
+Bus::TransferAwaiter::TransferAwaiter(
+    Bus& bus,
+    uint16_t dev_addr,
+    std::span<const uint8_t> txbuf,
+    std::span<uint8_t> rxbuf,
+    XferMethod method,
+    ecr::Duration xfer_timeout,
+    Err early_error) noexcept
+    : bus_(bus)
+    , dev_addr_(dev_addr)
+    , txbuf_(txbuf)
+    , rxbuf_(rxbuf)
+    , method_(method)
+    , xfer_timeout_(xfer_timeout)
+    , early_error_(early_error)
+{
+}
+
+Bus::TransferAwaiter::~TransferAwaiter() noexcept
+{
+    waiter_.reset();
+    if (started_ && !finished_)
+    {
+        const ecr::port::CriticalSection cs;
+        (void)finish_locked();
+    }
+}
+
+bool Bus::TransferAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept
+{
+    if (!bus_.i2c_)
+    {
+        early_error_ = Err::kNotInitialized;
+        return false;
+    }
+
+    if (dev_addr_ > 0x7f)
+    {
+        early_error_ = Err::kInvalidArg;
+        return false;
+    }
+
+    if (method_ == XferMethod::kDMA &&
+        ((!txbuf_.empty() && !bus_.tx_dma_.instance) ||
+         (!rxbuf_.empty() && !bus_.rx_dma_.instance)))
+    {
+        early_error_ = Err::kUnsupported;
+        return false;
+    }
+
+    if (xfer_timeout_ <= ecr::Duration::zero())
+    {
+        early_error_ = Err::kTimeout;
+        return false;
+    }
+
+    {
+        const ecr::port::CriticalSection cs;
+
+        if (!LL_I2C_IsEnabled(bus_.i2c_))
+        {
+            early_error_ = Err::kNotInitialized;
+            return false;
+        }
+        if (LL_I2C_IsActiveFlag_BUSY(bus_.i2c_))
+        {
+            early_error_ = Err::kBusy;
+            return false;
+        }
+
+        // Drain an ISR completion that raced with the preceding timeout.
+        bus_.completion_.reset();
+
+        LL_I2C_WriteReg(bus_.i2c_, ICR, kClearFlags);
+        if (LL_I2C_IsActiveFlag_RXNE(bus_.i2c_))
+            (void)LL_I2C_ReceiveData8(bus_.i2c_);
+        flush_tx(bus_.i2c_);
+
+        bus_.tx_ = txbuf_;
+        bus_.rx_ = rxbuf_;
+        bus_.address_ = dev_addr_ << 1;
+        bus_.method_ = method_;
+        bus_.reading_ = txbuf_.empty() && !rxbuf_.empty();
+        bus_.result_ = Err::kOk;
+        bus_.active_ = true;
+        started_ = true;
+
+        bus_.start_chunk(
+            bus_.reading_ ? LL_I2C_GENERATE_START_READ : LL_I2C_GENERATE_START_WRITE);
+    }
+
+    const ecr::Instant deadline = ecr::Clock::now() + xfer_timeout_;
+    waiter_.emplace(bus_.completion_, deadline);
+    return waiter_->await_suspend(handle);
+}
+
+Err Bus::TransferAwaiter::await_resume() noexcept
+{
+    if (!started_)
+        return early_error_;
+
+    if (waiter_.has_value())
+    {
+        (void)waiter_->await_resume();
+        waiter_.reset();
+    }
+
+    const ecr::port::CriticalSection cs;
+    return finish_locked();
+}
+
+Err Bus::TransferAwaiter::finish_locked() noexcept
+{
+    finished_ = true;
+    if (bus_.active_)
+    {
+        // Disable DMA before returning borrowed buffers, even if no IRQ arrived.
+        bus_.quiesce(true);
+        bus_.active_ = false;
+        if (bus_.result_ == Err::kOk)
+            bus_.result_ = Err::kTimeout;
+    }
+    bus_.tx_ = {};
+    bus_.rx_ = {};
+    return bus_.result_;
+}
+
 ErrStatus Bus::init(const Config& config)
 {
     // Conflict DMA instance and channel.
@@ -93,96 +220,33 @@ ecr::Task<std::optional<Bus::Scoped>> Bus::acquire(ecr::Duration timeout)
     co_return std::nullopt;
 }
 
-ecr::Task<Err> Bus::probe(uint16_t dev_addr, ecr::Duration timeout)
+Bus::TransferAwaiter Bus::probe(uint16_t dev_addr, ecr::Duration timeout)
 {
-    return transmit(dev_addr, {}, XferMethod::kIRQ, timeout);
+    return TransferAwaiter{*this, dev_addr, {}, {}, XferMethod::kIRQ, timeout};
 }
 
-ecr::Task<Err> Bus::transmit(
+Bus::TransferAwaiter Bus::transmit(
     uint16_t dev_addr, std::span<const uint8_t> txbuf,
     XferMethod method, ecr::Duration xfer_timeout)
 {
-    return transfer(dev_addr, txbuf, {}, method, xfer_timeout);
+    return TransferAwaiter{*this, dev_addr, txbuf, {}, method, xfer_timeout};
 }
 
-ecr::Task<Err> Bus::receive(
+Bus::TransferAwaiter Bus::receive(
     uint16_t dev_addr, std::span<uint8_t> rxbuf,
     XferMethod method, ecr::Duration xfer_timeout)
 {
-    if (rxbuf.empty())
-        co_return Err::kInvalidArg;
-    co_return co_await transfer(dev_addr, {}, rxbuf, method, xfer_timeout);
+    const Err early = rxbuf.empty() ? Err::kInvalidArg : Err::kOk;
+    return TransferAwaiter{*this, dev_addr, {}, rxbuf, method, xfer_timeout, early};
 }
 
-ecr::Task<Err> Bus::transmit_receive(
+Bus::TransferAwaiter Bus::transmit_receive(
     uint16_t dev_addr, std::span<const uint8_t> txbuf,
     std::span<uint8_t> rxbuf, XferMethod method,
     ecr::Duration xfer_timeout)
 {
-    if (txbuf.empty() || rxbuf.empty())
-        co_return Err::kInvalidArg;
-    co_return co_await transfer(dev_addr, txbuf, rxbuf, method, xfer_timeout);
-}
-
-ecr::Task<Err> Bus::transfer(
-    uint16_t dev_addr, std::span<const uint8_t> txbuf,
-    std::span<uint8_t> rxbuf, XferMethod method,
-    ecr::Duration xfer_timeout)
-{
-    if (!i2c_)
-        co_return Err::kNotInitialized;
-
-    if (dev_addr > 0x7f)
-        co_return Err::kInvalidArg;
-
-    if (method == XferMethod::kDMA &&
-        ((!txbuf.empty() && !tx_dma_.instance) || (!rxbuf.empty() && !rx_dma_.instance)))
-        co_return Err::kUnsupported;
-
-    if (xfer_timeout <= ecr::Duration::zero())
-        co_return Err::kTimeout;
-
-    {
-        const ecr::port::CriticalSection cs;
-
-        if (!LL_I2C_IsEnabled(i2c_))
-            co_return Err::kNotInitialized;
-        if (LL_I2C_IsActiveFlag_BUSY(i2c_))
-            co_return Err::kBusy;
-
-        // Drain an ISR completion that raced with the preceding timeout.
-        completion_.reset();
-
-        LL_I2C_WriteReg(i2c_, ICR, kClearFlags);
-        if (LL_I2C_IsActiveFlag_RXNE(i2c_))
-            (void)LL_I2C_ReceiveData8(i2c_);
-        flush_tx(i2c_);
-
-        tx_ = txbuf;
-        rx_ = rxbuf;
-        address_ = dev_addr << 1;
-        method_ = method;
-        reading_ = txbuf.empty() && !rxbuf.empty();
-        result_ = Err::kOk;
-        active_ = true;
-
-        start_chunk(reading_ ? LL_I2C_GENERATE_START_READ : LL_I2C_GENERATE_START_WRITE);
-    }
-
-    (void)co_await completion_.wait_for(xfer_timeout);
-
-    const ecr::port::CriticalSection cs;
-    if (active_)
-    {
-        // Disable DMA before returning borrowed buffers, even if no IRQ arrived.
-        quiesce(true);
-        active_ = false;
-        if (result_ == Err::kOk)
-            result_ = Err::kTimeout;
-    }
-    tx_ = {};
-    rx_ = {};
-    co_return result_;
+    const Err early = (txbuf.empty() || rxbuf.empty()) ? Err::kInvalidArg : Err::kOk;
+    return TransferAwaiter{*this, dev_addr, txbuf, rxbuf, method, xfer_timeout, early};
 }
 
 void Bus::start_chunk(uint32_t request)

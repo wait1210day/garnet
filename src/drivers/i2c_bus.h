@@ -4,6 +4,8 @@
 #ifndef GARNET_I2C_BUS_H
 #define GARNET_I2C_BUS_H
 
+#include <array>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -33,12 +35,54 @@ using Err = ErrStatus;
 class Bus
 {
 public:
+    // Shared DMA-accessible scratch buffer owned by the bus (protected by bus_lock_).
+    // Used by i2c::Dev helpers so command/register buffers do not inflate coroutine frames.
+    static constexpr size_t kScratchBytes = 64;
+
     Bus() = default;
     // All Scoped objects must be destroyed and IRQ forwarding detached first.
     ~Bus() = default;
 
     GARNET_NON_COPYABLE(Bus)
     GARNET_NON_MOVABLE(Bus)
+
+    // Zero-frame awaiter for a single I2C transfer.
+    // Allocated directly inside the caller's coroutine frame (no FiberArena allocation).
+    class TransferAwaiter
+    {
+    public:
+        GARNET_NON_COPYABLE(TransferAwaiter)
+        GARNET_NON_MOVABLE(TransferAwaiter)
+
+        TransferAwaiter(
+            Bus& bus,
+            uint16_t dev_addr,
+            std::span<const uint8_t> txbuf,
+            std::span<uint8_t> rxbuf,
+            XferMethod method,
+            ecr::Duration xfer_timeout,
+            Err early_error = Err::kOk) noexcept;
+
+        ~TransferAwaiter() noexcept;
+
+        bool await_ready() const noexcept { return early_error_ != Err::kOk; }
+        bool await_suspend(std::coroutine_handle<> handle) noexcept;
+        Err await_resume() noexcept;
+
+    private:
+        Err finish_locked() noexcept;
+
+        Bus& bus_;
+        uint16_t dev_addr_;
+        std::span<const uint8_t> txbuf_;
+        std::span<uint8_t> rxbuf_;
+        XferMethod method_;
+        ecr::Duration xfer_timeout_;
+        Err early_error_{Err::kOk};
+        bool started_{false};
+        bool finished_{false};
+        std::optional<ecr::Signal<>::WaitAwaiter<true>> waiter_{};
+    };
 
     // Owns the bus mutex until destruction; movable, but not copyable.
     // Bus must outlive Scoped. Moving transfers ownership; operations on the
@@ -66,18 +110,18 @@ public:
             return *this;
         }
 
-        [[nodiscard]] ecr::Task<Err> probe(uint16_t dev_addr, ecr::Duration timeout)
+        [[nodiscard]] TransferAwaiter probe(uint16_t dev_addr, ecr::Duration timeout)
         {
             GCHECK(bus_ && "invalid operation");
             return bus_->probe(dev_addr, timeout);
         }
 
-        // Buffers are borrowed until the returned Task completes, including abort cleanup.
+        // Buffers are borrowed until the returned TransferAwaiter completes, including abort cleanup.
         // DMA buffers must be DMA-accessible (not the CCM core alias).
         // On failure RX may be partially updated. Empty TX probes the address;
         // empty RX is rejected. Each timeout covers only this transfer, not
         // acquisition or earlier operations. Zero or negative never starts a transfer.
-        [[nodiscard]] ecr::Task<Err> transmit(
+        [[nodiscard]] TransferAwaiter transmit(
             uint16_t dev_addr, std::span<const uint8_t> txbuf,
             XferMethod method, ecr::Duration xfer_timeout)
         {
@@ -85,7 +129,7 @@ public:
             return bus_->transmit(dev_addr, txbuf, method, xfer_timeout);
         }
 
-        [[nodiscard]] ecr::Task<Err> receive(
+        [[nodiscard]] TransferAwaiter receive(
             uint16_t dev_addr, std::span<uint8_t> rxbuf,
             XferMethod method, ecr::Duration xfer_timeout)
         {
@@ -94,7 +138,7 @@ public:
         }
 
         // Nonempty buffers: write + repeated START + read + STOP, one timeout.
-        [[nodiscard]] ecr::Task<Err> transmit_receive(
+        [[nodiscard]] TransferAwaiter transmit_receive(
             uint16_t dev_addr,
             std::span<const uint8_t> txbuf,
             std::span<uint8_t> rxbuf,
@@ -102,6 +146,13 @@ public:
         {
             GCHECK(bus_ && "invalid operation");
             return bus_->transmit_receive(dev_addr, txbuf, rxbuf, method, xfer_timeout);
+        }
+
+        // Exclusive access to the bus's DMA-safe scratch buffer while Scoped is held.
+        [[nodiscard]] std::span<uint8_t> scratch_buf() noexcept
+        {
+            GCHECK(bus_ && "invalid operation");
+            return bus_->scratch_;
         }
 
     private:
@@ -160,23 +211,18 @@ public:
 
 private:
     // Called only while Scoped owns bus_lock_. IRQ handlers do not take it.
-    [[nodiscard]] ecr::Task<Err> probe(uint16_t dev_addr, ecr::Duration timeout);
-    [[nodiscard]] ecr::Task<Err> transmit(
+    [[nodiscard]] TransferAwaiter probe(uint16_t dev_addr, ecr::Duration timeout);
+    [[nodiscard]] TransferAwaiter transmit(
         uint16_t dev_addr, std::span<const uint8_t> txbuf,
         XferMethod method, ecr::Duration xfer_timeout);
-    [[nodiscard]] ecr::Task<Err> receive(
+    [[nodiscard]] TransferAwaiter receive(
         uint16_t dev_addr, std::span<uint8_t> rxbuf,
         XferMethod method, ecr::Duration xfer_timeout);
-    [[nodiscard]] ecr::Task<Err> transmit_receive(
+    [[nodiscard]] TransferAwaiter transmit_receive(
         uint16_t dev_addr,
         std::span<const uint8_t> txbuf,
         std::span<uint8_t> rxbuf,
         XferMethod method, ecr::Duration xfer_timeout);
-
-    ecr::Task<Err> transfer(
-        uint16_t dev_addr, std::span<const uint8_t> txbuf,
-        std::span<uint8_t> rxbuf, XferMethod method,
-        ecr::Duration xfer_timeout);
 
     void start_chunk(uint32_t request);
     void stop_dma();
@@ -201,6 +247,8 @@ private:
     bool reading_{false};
     bool active_{false};
     bool dma_active_{false};
+
+    alignas(4) std::array<uint8_t, kScratchBytes> scratch_{};
 };
 
 } // namespace i2c
