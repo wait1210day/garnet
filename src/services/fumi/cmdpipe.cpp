@@ -49,75 +49,79 @@ ecr::Task<void> CmdPipe::handle_frame(std::span<uint8_t> frame)
     if (payload_len != reader.remaining_bytes())
         co_return;
 
-    if (channel == proto::Channel::kCmd)
+    if (channel != proto::Channel::kCmd || payload_len == 0)
+        co_return;
+
+    auto opcode = reader.read_enum<proto::CmdOpcode>();
+    auto transaction_id = reader.read_numeric<uint16_t>();
+    auto nb_operands = reader.read_numeric<uint8_t>();
+    if (reader.has_error())
+        co_return;
+
+    auto tx = co_await shared_->acquire_tx(kTimeout);
+    if (!tx)
+        co_return;
+
+    CmdParseInfo info{
+        .reader = reader,
+        .transaction_id = transaction_id,
+        .nb_operands = nb_operands
+    };
+
+    EncodedFrame encoded = std::unexpected(FrameError::kFail);
+    // Protocol defined commands
+    switch (opcode)
     {
-        if (payload_len == 0)
-            co_return;
+        case proto::CmdOpcode::kHostHello:
+            encoded = handle_cmd_host_hello(*tx, info);
+            break;
 
-        auto opcode = reader.read_enum<proto::CmdOpcode>();
-        auto transaction_id = reader.read_numeric<uint16_t>();
-        auto nb_operands = reader.read_numeric<uint8_t>();
-        if (reader.has_error())
-            co_return;
+        case proto::CmdOpcode::kSetLevel:
+            encoded = handle_cmd_set_level(*tx, info);
+            break;
 
-        CmdParseInfo info{
-            .reader = reader,
-            .transaction_id = transaction_id,
-            .nb_operands = nb_operands
-        };
+        case proto::CmdOpcode::kGetStats:
+            encoded = handle_cmd_get_stats(*tx, info);
+            break;
 
-        // Protocol defined commands
-        switch (opcode)
-        {
-            case proto::CmdOpcode::kHostHello:
-                co_await handle_cmd_host_hello(info);
-                break;
+        case proto::CmdOpcode::kPing:
+            encoded = handle_cmd_ping(*tx, info);
+            break;
 
-            case proto::CmdOpcode::kSetLevel:
-                co_await handle_cmd_set_level(info);
-                break;
-
-            case proto::CmdOpcode::kGetStats:
-                co_await handle_cmd_get_stats(info);
-                break;
-
-            case proto::CmdOpcode::kPing:
-                co_await handle_cmd_ping(info);
-                break;
-
-            default:
-                FUMI_LOGW(kTAG, "unrecognized opcode 0x%02x", static_cast<uint8_t>(opcode));
-                co_await send_resp_err(info.transaction_id, 0, proto::ErrCode::kInvalidOpcode);
-                break;
-        }
+        default:
+            FUMI_LOGW(kTAG, "unrecognized opcode 0x%02x", static_cast<uint8_t>(opcode));
+            encoded = encode_resp_err(*tx, info.transaction_id, 0, proto::ErrCode::kInvalidOpcode);
+            break;
     }
+
+    if (encoded)
+        (void)co_await tx->transmit(*encoded, XferMethod::kDMA, kTimeout);
 }
 
-#define READER_ZERO_REMAIN_CHECK(info)                            \
-    if ((info).reader.remaining_bytes() > 0) {                    \
-        co_await send_resp_err((info).transaction_id, 0,          \
-            proto::ErrCode::kIllFormedPacket);                    \
-        co_return;                                                \
+#define READER_ZERO_REMAIN_CHECK(tx_lock, info)                         \
+    if ((info).reader.remaining_bytes() > 0) {                          \
+        return encode_resp_err((tx_lock), (info).transaction_id, 0,     \
+            proto::ErrCode::kIllFormedPacket);                          \
     }
 
-#define RESP_INVALID_OPERAND_IF(info, cond)                       \
-    if (cond) {                                                   \
-        co_await send_resp_err((info).transaction_id, 0,          \
-            proto::ErrCode::kInvalidOperands);                    \
-        co_return;                                                \
+#define RESP_INVALID_OPERAND_IF(tx_lock, info, cond)                    \
+    if (cond) {                                                         \
+        return encode_resp_err((tx_lock), (info).transaction_id, 0,     \
+            proto::ErrCode::kInvalidOperands);                          \
     }
 
 
-ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
+CmdPipe::EncodedFrame CmdPipe::handle_cmd_host_hello(
+    const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info)
 {
-    RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
-    READER_ZERO_REMAIN_CHECK(info)
+    RESP_INVALID_OPERAND_IF(tx_lock, info, info.nb_operands != 0)
+    READER_ZERO_REMAIN_CHECK(tx_lock, info)
 
     auto build_hash = get_build_id_sha1();
     GCHECK(build_hash.size_bytes() == 20);
 
-    co_await send_resp(
-        info.transaction_id, 0,
+    return encode_resp(
+        tx_lock, info.transaction_id, 0,
         Flags{proto::ResponseFlag::kDone},
         [build_hash](proto::PacketWriter& w) {
             w.write_istr("Garnet");
@@ -127,15 +131,16 @@ ecr::Task<void> CmdPipe::handle_cmd_host_hello(const CmdParseInfo& info)
     );
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
+CmdPipe::EncodedFrame CmdPipe::handle_cmd_set_level(
+    const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info)
 {
-    RESP_INVALID_OPERAND_IF(info, info.nb_operands != 1)
+    RESP_INVALID_OPERAND_IF(tx_lock, info, info.nb_operands != 1)
 
     auto level = info.reader.read_tagged_primitive<uint8_t>();
-    READER_ZERO_REMAIN_CHECK(info)
-    RESP_INVALID_OPERAND_IF(info, info.reader.has_error())
+    READER_ZERO_REMAIN_CHECK(tx_lock, info)
+    RESP_INVALID_OPERAND_IF(tx_lock, info, info.reader.has_error())
 
-    RESP_INVALID_OPERAND_IF(info,
+    RESP_INVALID_OPERAND_IF(tx_lock, info,
         level != static_cast<uint8_t>(proto::LogLevel::kDebug) &&
         level != static_cast<uint8_t>(proto::LogLevel::kInfo) &&
         level != static_cast<uint8_t>(proto::LogLevel::kWarn) &&
@@ -145,20 +150,21 @@ ecr::Task<void> CmdPipe::handle_cmd_set_level(const CmdParseInfo& info)
     FUMI_LOGI(kTAG, "log level will be set to 0x%02x", static_cast<uint8_t>(level));
     get_default_logger().set_level(static_cast<proto::LogLevel>(level));
 
-    co_await send_resp(info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
+    return encode_resp(tx_lock, info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
         [](proto::PacketWriter&) { return true; });
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
+CmdPipe::EncodedFrame CmdPipe::handle_cmd_get_stats(
+    const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info)
 {
-    RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
-    READER_ZERO_REMAIN_CHECK(info)
+    RESP_INVALID_OPERAND_IF(tx_lock, info, info.nb_operands != 0)
+    READER_ZERO_REMAIN_CHECK(tx_lock, info)
 
     Stats stats{};
     get_default_logger().get_stats_approx(stats);
 
-    co_await send_resp(
-        info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
+    return encode_resp(
+        tx_lock, info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
         [stats](proto::PacketWriter& w) {
             w.write_numeric<uint32_t>(stats.sent);
             w.write_numeric<uint32_t>(stats.uart_tx_error);
@@ -171,13 +177,14 @@ ecr::Task<void> CmdPipe::handle_cmd_get_stats(const CmdParseInfo& info)
     );
 }
 
-ecr::Task<void> CmdPipe::handle_cmd_ping(const CmdParseInfo& info)
+CmdPipe::EncodedFrame CmdPipe::handle_cmd_ping(
+    const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info)
 {
-    RESP_INVALID_OPERAND_IF(info, info.nb_operands != 0)
-    READER_ZERO_REMAIN_CHECK(info)
+    RESP_INVALID_OPERAND_IF(tx_lock, info, info.nb_operands != 0)
+    READER_ZERO_REMAIN_CHECK(tx_lock, info)
 
-    co_await send_resp(
-        info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
+    return encode_resp(
+        tx_lock, info.transaction_id, 0, Flags{proto::ResponseFlag::kDone},
         [](proto::PacketWriter& w) {
             return w.write_istr("PONG!");
         }

@@ -5,7 +5,9 @@
 #define GARNET_CMDPIPE_H
 
 #include <chrono>
+#include <expected>
 #include <optional>
+#include <span>
 
 #include "base/coro/ecr.h"
 #include "base/err.h"
@@ -27,8 +29,10 @@ struct CmdParseInfo
 class CmdPipe
 {
 public:
-    constexpr static size_t kFiberArenaBytes = 1536;
+    constexpr static size_t kFiberArenaBytes = 1024;
     constexpr static ecr::Duration kTimeout = std::chrono::milliseconds(10);
+
+    using EncodedFrame = std::expected<std::span<const uint8_t>, FrameError>;
 
     struct Config
     {
@@ -38,14 +42,18 @@ public:
         uint8_t priority;
     };
 
+    ErrStatus init(const Config& config);
+
+private:
     template<typename F>
-    ecr::Task<FrameError> send_resp(uint16_t transaction_id, uint16_t resp_seq,
-                                    Flags<proto::ResponseFlag> flags, F fill_payload)
+    [[nodiscard]] EncodedFrame encode_resp(
+        const uart::Transmitter::Scoped& tx_lock,
+        uint16_t transaction_id, uint16_t resp_seq,
+        Flags<proto::ResponseFlag> flags, F&& fill_payload)
     {
-        return shared_->encode_send_frame(
-            proto::Channel::kResponse, kTimeout,
-            [transaction_id, resp_seq, flags,
-             fill_payload = std::move(fill_payload)](proto::PacketWriter& w) mutable {
+        return shared_->encode_frame(
+            tx_lock, proto::Channel::kResponse,
+            [transaction_id, resp_seq, flags, &fill_payload](proto::PacketWriter& w) {
                 w.write_numeric(transaction_id);
                 w.write_numeric(resp_seq);
                 w.write_numeric(flags.raw_value());
@@ -54,30 +62,33 @@ public:
         );
     }
 
-    ecr::Task<FrameError> send_resp_err(uint16_t transaction_id, uint16_t seq, proto::ErrCode err)
+    [[nodiscard]] EncodedFrame encode_resp_err(
+        const uart::Transmitter::Scoped& tx_lock,
+        uint16_t transaction_id, uint16_t seq, proto::ErrCode err)
     {
         Flags<proto::ResponseFlag> flags;
         flags.set(proto::ResponseFlag::kDone);
         flags.set(proto::ResponseFlag::kErr);
-        return send_resp(
-            transaction_id, seq, flags, [err](proto::PacketWriter& w) {
+        return encode_resp(
+            tx_lock, transaction_id, seq, flags, [err](proto::PacketWriter& w) {
                 w.write_enum(err);
                 return true;
             }
         );
     }
 
-    ErrStatus init(const Config& config);
-
-private:
     ecr::Task<void> handle_frame(std::span<uint8_t> frame);
     static ecr::Task<void> task_routine(CmdPipe *self);
 
-    // Protocol defined command handlers
-    ecr::Task<void> handle_cmd_host_hello(const CmdParseInfo& info);
-    ecr::Task<void> handle_cmd_set_level(const CmdParseInfo& info);
-    ecr::Task<void> handle_cmd_get_stats(const CmdParseInfo& info);
-    ecr::Task<void> handle_cmd_ping(const CmdParseInfo& info);
+    // Synchronous protocol command handlers: encode response into shared TX buffer.
+    [[nodiscard]] EncodedFrame handle_cmd_host_hello(
+        const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info);
+    [[nodiscard]] EncodedFrame handle_cmd_set_level(
+        const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info);
+    [[nodiscard]] EncodedFrame handle_cmd_get_stats(
+        const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info);
+    [[nodiscard]] EncodedFrame handle_cmd_ping(
+        const uart::Transmitter::Scoped& tx_lock, const CmdParseInfo& info);
 
     SharedResources *shared_{nullptr};
     uart::Receiver *uart_rx_{nullptr};

@@ -6,7 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <span>
+#include <type_traits>
 
 #include "base/coro/ecr.h"
 #include "drivers/uart.h"
@@ -30,6 +33,8 @@ enum class FrameError
 class SharedResources
 {
 public:
+    using PayloadWriterFn = bool (*)(void *ctx, proto::PacketWriter& writer);
+
     struct Config
     {
         CRC_TypeDef *ll_crc;
@@ -42,49 +47,29 @@ public:
     // this synchronous hardware CRC computation (must not be called from ISR).
     [[nodiscard]] uint16_t compute_crc16(std::span<const uint8_t> data) const;
 
-    template<typename F>
-    ecr::Task<FrameError> encode_send_frame(proto::Channel ch, ecr::Duration timeout, F callback)
+    // Acquire exclusive ownership of both the UART transmitter and the shared TX buffer.
+    ecr::Task<std::optional<uart::Transmitter::Scoped>> acquire_tx(ecr::Duration timeout)
     {
-        auto tx = co_await uart_tx_->acquire(timeout);
-        if (!tx)
-            co_return FrameError::kErrAcquireLock;
+        return uart_tx_->acquire(timeout);
+    }
 
-        proto::PacketWriter writer(std::span{
-            tx_buffer_ + wire::kCobsHeadroom, wire::kMaxCobsInputBytes});
+    // Synchronously serialize, CRC, and COBS-encode a frame into `tx_buffer_`.
+    // The caller must hold `tx_lock` until transmission of the returned span finishes.
+    [[nodiscard]] std::expected<std::span<const uint8_t>, FrameError>
+    encode_frame(const uart::Transmitter::Scoped& tx_lock, proto::Channel ch,
+                 PayloadWriterFn fn, void *ctx);
 
-        // Header
-        writer.write_numeric(proto::kMagic);
-        writer.write_numeric(proto::kVersion);
-        writer.write_enum(ch);
-        std::size_t payload_size_pos = writer.current_pos();
-        writer.skip_bytes(sizeof(uint16_t));
-        if (writer.has_error())
-            co_return FrameError::kErrSize;
-
-        // Write payload
-        if (!callback(writer))
-            co_return FrameError::kErrSize;
-        if (writer.has_error() || writer.current_pos() > proto::kMaxFrameBytes)
-            co_return FrameError::kErrSize;
-
-        const std::size_t payload_size = writer.current_pos()
-            - payload_size_pos - sizeof(uint16_t);
-        writer.write_numeric_at<uint16_t>(payload_size, payload_size_pos);
-
-        // Compute and append CRC
-        const uint16_t crc16 = compute_crc16(writer.result());
-        writer.write_numeric<uint16_t>(crc16);
-        GCHECK(!writer.has_error());
-
-        // COBS encoding
-        auto encoded = wire::encode_inplace(tx_buffer_, writer.current_pos());
-        if (encoded.empty())
-            co_return FrameError::kErrEncode;
-
-        // Send
-        if (co_await tx->transmit(encoded, XferMethod::kDMA, timeout) != ErrStatus::kOk)
-            co_return FrameError::kErrTransport;
-        co_return FrameError::kOk;
+    template<typename F>
+    [[nodiscard]] std::expected<std::span<const uint8_t>, FrameError>
+    encode_frame(const uart::Transmitter::Scoped& tx_lock, proto::Channel ch, F&& callback)
+    {
+        return encode_frame(
+            tx_lock, ch,
+            [](void *ctx, proto::PacketWriter& w) -> bool {
+                return (*static_cast<std::remove_reference_t<F> *>(ctx))(w);
+            },
+            const_cast<void *>(static_cast<const void *>(&callback))
+        );
     }
 
 private:

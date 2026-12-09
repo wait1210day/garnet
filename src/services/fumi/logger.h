@@ -59,7 +59,7 @@ public:
     constexpr static uint32_t kMsgMaxLen = 256;
     constexpr static uint32_t kNbSlots = 16;
     constexpr static int kTagMaxLen = 24;
-    constexpr static size_t kFiberArenaBytes = 1024;
+    constexpr static size_t kFiberArenaBytes = 512;
 
     struct Config
     {
@@ -111,7 +111,7 @@ public:
     // the structure.
     void get_stats_approx(Stats& out) const;
 
-private:
+public:
     static_assert(std::atomic<uint8_t>::is_always_lock_free &&
         "requires lock-free atomic implementation");
 

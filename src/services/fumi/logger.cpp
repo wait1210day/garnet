@@ -79,19 +79,33 @@ ecr::Task<void> Logger::task_routine(Logger *self)
             (void)self->q_free_slot_.try_send(slot_idx);
         });
 
-        auto result = co_await self->shared_->encode_send_frame(
-            proto::Channel::kLog, 10ms, [slot, &send_free_slot](proto::PacketWriter& w) {
-                w.write_enum(slot->level);
-                w.write_numeric<uint64_t>(slot->timestamp);
-                w.write_sstr(slot->tag);
-                w.write_sstr(slot->fmt);
-                w.write_numeric<uint8_t>(slot->nb_args);
-                w.write_bytes({slot->argsbuf, slot->argsbuf_len});
+        FrameError result = FrameError::kOk;
+        auto tx = co_await self->shared_->acquire_tx(10ms);
+        if (!tx)
+        {
+            result = FrameError::kErrAcquireLock;
+        }
+        else
+        {
+            auto encoded = self->shared_->encode_frame(
+                *tx, proto::Channel::kLog, [slot, &send_free_slot](proto::PacketWriter& w) {
+                    w.write_enum(slot->level);
+                    w.write_numeric<uint64_t>(slot->timestamp);
+                    w.write_sstr(slot->tag);
+                    w.write_sstr(slot->fmt);
+                    w.write_numeric<uint8_t>(slot->nb_args);
+                    w.write_bytes({slot->argsbuf, slot->argsbuf_len});
 
-                send_free_slot.advance();
-                return true;
-            }
-        );
+                    send_free_slot.advance();
+                    return true;
+                }
+            );
+
+            if (!encoded)
+                result = encoded.error();
+            else if (co_await tx->transmit(*encoded, XferMethod::kDMA, 10ms) != ErrStatus::kOk)
+                result = FrameError::kErrTransport;
+        }
 
         if (result == FrameError::kOk)
             self->stats_.sent++;
