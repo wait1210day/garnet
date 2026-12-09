@@ -56,11 +56,12 @@ void mpu_stack_guard_init();
         }                                               \
     } while (0)
 
-#define GCHECK_OK(err, info)                            \
-    do {                                                \
-        if (err != ErrStatus::kOk) [[unlikely]] {       \
-            ::panic::panic_with_errstatus(err, info);   \
-        }                                               \
+#define GCHECK_OK(err, info)                                    \
+    do {                                                        \
+        const auto _gcheck_err = (err);                         \
+        if (_gcheck_err != ErrStatus::kOk) [[unlikely]] {       \
+            ::panic::panic_with_errstatus(_gcheck_err, info);   \
+        }                                                       \
     } while (0)
 
 #endif //GARNET_PANIC_H

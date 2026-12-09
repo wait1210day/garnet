@@ -189,7 +189,7 @@ void app_main()
                     meas.payload.ctrl_state == ctrl::ControlState::kUnmanaged ?
                     FUMI_LITERAL_STR("unmanaged") : FUMI_LITERAL_STR("operational");
 
-            FUMI_LOGI(kTAG, "%s, %.02fV;%.02fA %.02fV;%.02fA eff=%.03f %lu %lu",
+            FUMI_LOGI(kTAG, "%s, %.02fV;%.02fA %.02fV;%.02fA eff=%.03f",
                 ctrl_state_str,
                 meas.payload.vin_filtered,
                 meas.payload.iout_filtered,
