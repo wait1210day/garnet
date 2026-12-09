@@ -19,9 +19,10 @@
 class Janus
 {
 public:
-    constexpr static size_t kFiberArenaBytes = 2048;
     constexpr static float kDefaultVout = 5.0f;
     constexpr static float kDefaultIout = 2.0f;
+    constexpr static uint32_t kPowerSeqFiberArenaBytes = 1024 * 3;
+    constexpr static uint32_t kMeasuresFiberArenaBytes = 256;
 
     struct Config
     {
@@ -41,7 +42,8 @@ public:
 
 private:
     ecr::Task<ErrStatus> init_hardware();
-    static ecr::Task<void> fiber_routine(Janus *self);
+    static ecr::Task<void> power_seq_fiber(Janus *self);
+    static ecr::Task<void> measures_fiber(Janus *self);
 
     Config cfg_{};
     ctrl::Ctrloop *ctrl_{nullptr};
@@ -57,9 +59,13 @@ private:
     using PipeReader = AtomicSnapshot<ctrl::TargetSet>::Reader<Priority::kCtrloopIrq>;
     PipeWriter ctrl_pipe_writer_;
 
-    ecr::StaticFiberArena<kFiberArenaBytes> fiber_arena_{};
-    std::optional<ecr::Fiber> fiber_{};
-    hermes::OverwriteQueue<msg::Setpoint::Topic> q_setpoint_{};
+    ecr::StaticFiberArena<kPowerSeqFiberArenaBytes> power_seq_fiber_arena_{};
+    std::optional<ecr::Fiber> power_seq_fiber_{};
+    ecr::StaticFiberArena<kMeasuresFiberArenaBytes> measures_fiber_arena_{};
+    std::optional<ecr::Fiber> measures_fiber_{};
+    hermes::OverwriteQueue<msg::SetpointRequest::Topic> q_setpoint_{};
+
+    msg::PowerMeasures measures_{};
 };
 
 #endif // GARNET_JANUS_H

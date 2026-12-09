@@ -7,9 +7,12 @@
 #include "stm32g4xx_ll_gpio.h"
 
 #include "base/panic.h"
+#include "base/ewma_filter.h"
+
 #include "drivers/i2c_device.h"
 #include "drivers/i2cdev/mcp4728.h"
 #include "drivers/i2cdev/pca9536.h"
+
 #include "services/fumi/logger.h"
 #include "services/hermes_messages.h"
 #include "services/janus.h"
@@ -227,7 +230,16 @@ ecr::Task<ErrStatus> hwovp_init(i2c::Bus *bus)
     return init_mcp4728_dac(bus);
 }
 
-ctrl::TargetSet eval_output_soa_protect(const msg::Setpoint& desired)
+constexpr float kMaxVout = 36.0f;
+constexpr float kMinVout = 3.3f;
+constexpr float kMaxVin = 36.0f;
+// This current limit applies to both side (input and output).
+constexpr float kMaxCurrent = 20.0f;
+
+// Approximate efficiency, to estimate input current
+constexpr float kApproxEff = 0.90f;
+
+ctrl::TargetSet eval_output_soa_protect(const msg::SetpointRequest& desired)
 {
     // TODO(masshiroio): implement this
     return {
@@ -250,8 +262,10 @@ ErrStatus Janus::init(const Config& config)
     // Immediately force gate driver power domain OFF before starting the fiber.
     LL_GPIO_ResetOutputPin(cfg_.gdrv_pwren_port, cfg_.gdrv_pwren_pin);
 
-    fiber_.emplace(fiber_arena_, "janus", config.priority);
-    fiber_->spawn(*config.executor, &Janus::fiber_routine, this);
+    power_seq_fiber_.emplace(power_seq_fiber_arena_, "janus::power_seq_fiber", config.priority);
+    power_seq_fiber_->spawn(*config.executor, &Janus::power_seq_fiber, this);
+
+    measures_fiber_.emplace(measures_fiber_arena_, "janus::measures_fiber", config.priority);
 
     return ErrStatus::kOk;
 }
@@ -308,11 +322,13 @@ ecr::Task<ErrStatus> Janus::init_hardware()
     co_return ErrStatus::kOk;
 }
 
-ecr::Task<void> Janus::fiber_routine(Janus *self)
+ecr::Task<void> Janus::power_seq_fiber(Janus *self)
 {
     FUMI_LOGI(kTAG, "janus fiber started");
 
     GCHECK_OK(co_await self->init_hardware(), "failed to initialize janus hardware");
+
+    self->measures_fiber_->spawn(*self->cfg_.executor, &Janus::measures_fiber, self);
 
     GCHECK_OK(hermes::get_default_bus().sub_overwrite(self->q_setpoint_),
               "failed to subscribe event on hermes bus");
@@ -332,7 +348,7 @@ ecr::Task<void> Janus::fiber_routine(Janus *self)
 
     while (true)
     {
-        std::optional<hermes::Message<msg::Setpoint::Topic>> req_sp;
+        std::optional<hermes::Message<msg::SetpointRequest::Topic>> req_sp;
         if (gdrv_enabled)
         {
             const ecr::Duration elapsed = ecr::Clock::now() - standby_start;
@@ -436,5 +452,49 @@ ecr::Task<void> Janus::fiber_routine(Janus *self)
         }
 
         standby_start = ecr::Clock::now();
+    }
+}
+
+ecr::Task<void> Janus::measures_fiber(Janus *self)
+{
+    FUMI_LOGI(kTAG, "janus measures fiber started");
+
+    EwmaFilterF32 vin_flt(0.8);
+    EwmaFilterF32 vout_flt(0.8);
+    EwmaFilterF32 iin_flt(0.2);
+    EwmaFilterF32 iout_flt(0.2);
+
+    auto& reader = self->ctrl_->get_measures_reader();
+    auto& m = self->measures_;
+    while (true)
+    {
+
+        auto result = reader.load<Priority::kJanus>(5ms);
+        GCHECK(result && "bug: failed to load measures from lock-free pipe");
+
+        m.vin = result->v1;
+        m.vout = result->v2;
+        m.iin = result->i1;
+        m.iout = result->i2;
+        m.ctrl_state = result->ctrl_state;
+        m.op_region = result->op_region;
+
+        m.vin_filtered = vin_flt.update(m.vin);
+        m.vout_filtered = vout_flt.update(m.vout);
+        m.iin_filtered = iin_flt.update(m.iin);
+        m.iout_filtered = iout_flt.update(m.iout);
+
+        float in_power = m.vin_filtered * m.iin_filtered;
+        float out_power = m.vout_filtered * m.iout_filtered;
+        if (out_power >= 5.0f && in_power >= 5.0f)
+            m.eff = out_power / in_power;
+        else
+            m.eff = 0;
+
+        auto err = hermes::get_default_bus().pub<msg::PowerMeasures::Topic>(m);
+        if (err != ErrStatus::kOk)
+            FUMI_LOGE(kTAG, "failed to publish PowerMeasures topic");
+
+        co_await ecr::delay(5ms);
     }
 }

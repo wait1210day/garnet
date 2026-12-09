@@ -178,52 +178,26 @@ void app_main()
     debug_monitor.spawn(g_executor, []() -> ecr::Task<void> {
         using namespace std::chrono_literals;
 
-        EwmaFilterF32 v1_flt(0.8);
-        EwmaFilterF32 v2_flt(0.8);
-        EwmaFilterF32 i1_flt(0.2);
-        EwmaFilterF32 i2_flt(0.2);
+        hermes::OverwriteQueue<msg::PowerMeasures::Topic> q;
+        GCHECK_OK(hermes::get_default_bus().sub_overwrite(q), "failed to sub");
 
-        uint32_t prescaler = 0;
-
-        // TODO(masshiroio): implement slow sensor fetching & aggregating task.
-        ctrl::Measures meas{};
         while (true)
         {
-            co_await ecr::delay(1ms);
+            auto meas = co_await q.wait();
 
-            if (!g_ctrl.get_measures_reader().try_load<Priority::kInitAndSpawn>(meas))
-                continue;
-
-            const float v1 = v1_flt.update(meas.v1);
-            const float v2 = v2_flt.update(meas.v2);
-            const float i1 = i1_flt.update(meas.i1);
-            const float i2 = i2_flt.update(meas.i2);
-
-            if (++prescaler == 1000)
-            {
-                float eff = 0.0f;
-                if (i1 * v1 >= 1)
-                {
-                    eff = i2 * v2 / (i1 * v1);
-                }
-
-                auto ctrl_state_str =
-                    meas.ctrl_state == ctrl::ControlState::kUnmanaged ?
+            auto ctrl_state_str =
+                    meas.payload.ctrl_state == ctrl::ControlState::kUnmanaged ?
                     FUMI_LITERAL_STR("unmanaged") : FUMI_LITERAL_STR("operational");
 
-                FUMI_LOGI(kTAG, "%s, %.02fV;%.02fA %.02fV;%.02fA eff=%.03f iref=%.02f",
-                    ctrl_state_str, v1, i1, v2, i2, eff, meas.iref);
+            FUMI_LOGI(kTAG, "%s, %.02fV;%.02fA %.02fV;%.02fA eff=%.03f %lu %lu",
+                ctrl_state_str,
+                meas.payload.vin_filtered,
+                meas.payload.iout_filtered,
+                meas.payload.vout_filtered,
+                meas.payload.iout_filtered,
+                meas.payload.eff);
 
-                prescaler = 0;
-
-                /*
-                (void) hermes::get_default_bus().pub<msg::Setpoint::Topic>({
-                    .outstate = ctrl::OutputState::kRegulated,
-                    .vout = 12.0f,
-                    .iout = 1.0f
-                });
-                */
-            }
+            co_await ecr::delay(1s);
         }
     });
 
